@@ -9,3 +9,6 @@ __pycache__/
 *.flac
 *.wav
 *.m4a
+models/
+*.onnx
+.eco-*.tmp

@@ -8,6 +8,7 @@ from tkinter import messagebox, ttk
 import webbrowser
 
 from dotenv import dotenv_values
+import eco_config
 
 ROOT = Path(__file__).resolve().parent
 ENV = ROOT / ".env"
@@ -20,8 +21,8 @@ def save(token, owner, key, enabled, limit):
         raise ValueError("OWNER_ID-ն պետք է լինի դրական թիվ։ Այն կարող ես տեսնել /id հրամանով։")
     if key and not re.fullmatch(r"[a-zA-Z0-9_.-]+", key):
         raise ValueError("Ստուգիր ElevenLabs-ի բանալին։")
-    if enabled and not (owner and key):
-        raise ValueError("Վճարովի փորձի համար պետք են քո Telegram ID-ն ու ElevenLabs-ի բանալին։")
+    if enabled and not (owner and (key or eco_config.load().ready)):
+        raise ValueError("Լրացրու քո Telegram ID-ն և ElevenLabs-ի բանալին կամ նախ կարգավորիր ECONOMY.cmd-ը։")
     if not re.fullmatch(r"(?:[1-9]|10)", limit):
         raise ValueError("Ընտրիր օրական 1–10 փորձ։")
     ENV.write_text(f"TELEGRAM_TOKEN={token}\nOWNER_ID={owner}\nELEVENLABS_API_KEY={key}\n"
@@ -49,7 +50,7 @@ def main():
     ttk.Separator(frame).pack(fill="x", pady=15)
     ttk.Label(frame, text="Միայն վճարովի փորձի համար", font=("Segoe UI", 11, "bold")).pack(anchor="w")
     owner = field("OWNER_ID", "2. Քո Telegram ID-ն   ·   Բոտին գրիր /id")
-    key = field("ELEVENLABS_API_KEY", "3. ElevenLabs API key", True)
+    key = field("ELEVENLABS_API_KEY", "3. ElevenLabs API key  ·  միայն Economy-ի համար պարտադիր չէ", True)
     limit = field("DAILY_LIMIT", "Օրական փորձերի քանակը (1–10)", default="1")
     enabled = tk.BooleanVar(value=config.get("PAID_ENABLED") == "1")
     ttk.Checkbutton(frame, text="Թույլատրել վճարովի փորձերը միայն իմ ID-ով",

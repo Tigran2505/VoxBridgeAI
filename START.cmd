@@ -13,7 +13,7 @@ py -3.11 -m venv .venv
 if errorlevel 1 goto fail
 goto install
 :check
-".venv\Scripts\python.exe" -B -c "from importlib.util import find_spec; raise SystemExit(0 if all(find_spec(n) for n in ('aiogram','aiohttp','dotenv','imageio_ffmpeg','yt_dlp','yt_dlp_ejs')) else 1)"
+".venv\Scripts\python.exe" -B -c "from importlib.util import find_spec; raise SystemExit(0 if all(find_spec(n) for n in ('aiogram','aiohttp','dotenv','imageio_ffmpeg','yt_dlp','yt_dlp_ejs','sherpa_onnx','numpy','msgpack')) else 1)"
 if not errorlevel 1 goto launch
 :install
 ".venv\Scripts\python.exe" -m ensurepip --upgrade
@@ -21,12 +21,17 @@ if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto fail
 :launch
+if /i "%~1"=="--economy" goto economy
 if /i "%~1"=="--clip" goto clip
 ".venv\Scripts\python.exe" -B setup_bot.py
 if errorlevel 1 goto fail
 exit /b 0
 :clip
 ".venv\Scripts\python.exe" -B clip_tool.py
+if errorlevel 1 goto fail
+exit /b 0
+:economy
+".venv\Scripts\python.exe" -B eco_config.py
 if errorlevel 1 goto fail
 exit /b 0
 :fail
