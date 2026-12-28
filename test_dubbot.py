@@ -19,13 +19,18 @@ from media import MAX_BYTES, MediaError, extract, ffmpeg, render
 
 class Tests(unittest.TestCase):
     def test_settings(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(setup_bot, "ENV", Path(folder) / ".env"):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(setup_bot, "ENV", Path(folder) / ".env"), \
+             patch.object(setup_bot.eco_config, "FILE", Path(folder) / ".env.economy"):
             token = "123:" + "x" * 32
             setup_bot.save(token, "", "", False, "1")
             self.assertIn("PAID_ENABLED=0", setup_bot.ENV.read_text())
             with self.assertRaises(ValueError):
                 setup_bot.save(token, "7", "", True, "1")
             self.assertIn("PAID_ENABLED=0", setup_bot.ENV.read_text())
+            setup_bot.eco_config.save(setup_bot.eco_config.Keys("fake-google-local", "fake-fish-local"))
+            setup_bot.save(token, "7", "", True, "1")
+            self.assertIn("PAID_ENABLED=1", setup_bot.ENV.read_text())
 
     def test_no_charge_by_default_and_no_duplicate(self):
         self.assertFalse(Settings().can_pay(7))
