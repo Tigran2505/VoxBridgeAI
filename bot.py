@@ -1,0 +1,393 @@
+"""Private Telegram pilot for short, authorized clips. Run with Python 3.11+."""
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+import secrets
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from dotenv import dotenv_values
+
+import lipsync
+from dubbing import DubbingError, MODELS, dub, quote, reserve, remaining
+from media import LANGS, MAX_BYTES, MAX_SECONDS, MediaError, extract, render
+
+ROOT = Path(__file__).resolve().parent
+DATABASE = ROOT / "usage.sqlite3"
+SYNC_HELP = ("👄 Արդեն ունե՞ս ճիշտ ձայնով MP4։ Պատասխանիր այդ ֆայլին (Reply)՝ գրելով /sync։ "
+             "Կարող ես նաև ֆայլը նորից ուղարկել և ընտրել «Հարմարեցնել շուրթերը»։\n"
+             "Օգտագործվում է առաջին ձայնուղին։ Խոսքը նորից չի թարգմանվում։ "
+             "Ավելի լավ արդյունքի համար ընտրիր կադր, որտեղ բերանը բաց տեսանելի է։")
+RULES = ("Ուղարկիր քո MP4 տեսանյութը կամ MP3/M4A ձայնագրությունը՝ մինչև 60 վրկ և 19 ՄԲ։ "
+         "Խոսքի լեզուն որոշվում է ինքնաբերաբար։ Ընտրիր՝ ինչ լեզվով ես ուզում լսել։\n\n"
+         "Օգտագործիր միայն այն նյութը, որի թարգմանության և խոսողների ձայնի նմանակման թույլտվություն ունես։")
+RECHECK = ("\n\nՍտուգիր ElevenLabs-ի նախագծերն ու ծախսը, նախքան նորից ուղարկելը։ "
+           "Հարցումը կարող է արդեն վճարված լինել։")
+MIME = {"video/mp4": ".mp4", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/mpeg": ".mp3"}
+
+
+@dataclass(frozen=True)
+class Settings:
+    owner: int = 0
+    key: str = ""
+    enabled: bool = False
+    limit: int = 1
+
+    def can_pay(self, uid):
+        return self.enabled and self.owner == uid and uid > 0 and bool(self.key) and self.limit > 0
+
+
+@dataclass
+class Job:
+    uid: int
+    file_id: str
+    suffix: str
+    seconds: int
+    expires: float
+    lang: str = ""
+    model: str = ""
+    sync_duration: float = 0
+    reviewing: bool = False
+
+
+class Queue:
+    def __init__(self):
+        self.jobs = {}
+        self.busy = False
+
+    def issue(self, job):
+        self.jobs = {k: v for k, v in self.jobs.items() if v.expires > time.monotonic() and v.uid != job.uid}
+        if len(self.jobs) >= 128:
+            self.jobs.pop(next(iter(self.jobs)))
+        token = secrets.token_hex(8)
+        self.jobs[token] = job
+        return token
+
+    def find(self, token, uid):
+        job = self.jobs.get(token)
+        if job and job.uid == uid and time.monotonic() < job.expires:
+            return job
+        return None
+
+    def claim(self, token, uid, cfg):
+        job = self.find(token, uid)
+        if (self.busy or not job or job.reviewing or not cfg.can_pay(uid)
+                or job.lang not in LANGS or job.model not in MODELS):
+            return None
+        self.busy = True
+        return self.jobs.pop(token)
+
+    def claim_sync(self, token, uid, cfg, action):
+        job = self.find(token, uid)
+        if (self.busy or not job or not cfg.can_pay(uid) or not job.reviewing or job.lang
+                or job.suffix != ".mp4" or not 0 < job.sync_duration <= MAX_SECONDS
+                or action not in ("first5", "whole")
+                or (action == "first5" and job.sync_duration <= lipsync.SAMPLE)):
+            return None
+        self.busy = True
+        return self.jobs.pop(token)
+
+
+def keyboard(token, items, columns=1):
+    buttons = [InlineKeyboardButton(text=label, callback_data=f"{token}:{op}") for label, op in items]
+    rows = [buttons[i:i+columns] for i in range(0, len(buttons), columns)]
+    rows.append([InlineKeyboardButton(text="Չեղարկել", callback_data=f"{token}:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def parse_file(message, *, owner=None):
+    item = message.video or message.audio or message.document
+    if not item or item.mime_type not in MIME:
+        raise MediaError(RULES)
+    if not item.file_size or item.file_size > MAX_BYTES:
+        raise MediaError("Ֆայլը շատ մեծ է կամ չափը չի նշվել։ Ուղարկիր մինչև 19 ՄԲ։")
+    # Documents may lack duration. Quote the worst case, then verify the WAV before submission.
+    duration = getattr(item, "duration", None) or MAX_SECONDS
+    if not 0 < duration <= MAX_SECONDS:
+        raise MediaError("Այս տարբերակով կարող ես փորձել մինչև 60 վայրկյան։")
+    return Job(owner if owner is not None else message.from_user.id, item.file_id,
+               MIME[item.mime_type], duration, time.monotonic()+600)
+
+
+async def review_sync(bot, status, job, token, queue, cfg):
+    """Inspect locally. No provider access or quota reservation until explicit approval."""
+    if job.suffix != ".mp4" or not cfg.can_pay(job.uid) or job.lang:
+        await status.edit_text("Lipsync-ի համար պետք է սեփականատիրոջ MP4 ֆայլ։")
+        return
+    if queue.busy:
+        await status.edit_text("Մեկ այլ ֆայլ է մշակվում։ Սպասիր ավարտին ու նորից գրիր /sync։")
+        return
+    queue.busy = True
+    try:
+        await status.edit_text("Տեղում ստուգում եմ MP4-ը և հաշվում գինը։ ElevenLabs-ին ոչինչ չի ուղարկվել։")
+        with TemporaryDirectory(prefix="vox-check-") as tmp:
+            src = Path(tmp) / "dub.mp4"
+            await bot.download(job.file_id, destination=src, timeout=90)
+            seconds = await asyncio.to_thread(lipsync.inspect_video, src)
+        whole = lipsync.price(seconds)
+        sample = lipsync.price(lipsync.SAMPLE)
+        total = f"Ամբողջը՝ {seconds:g} վրկ · ≈ $"+str(whole)
+        options = []
+        if seconds > lipsync.SAMPLE:
+            total += f"\nԱռաջին 5 վրկ · ≈ $"+str(sample)
+            options.append((f"Հաստատում եմ · 5 վրկ · ≈ $"+str(sample), "first5"))
+        options.append((f"Հաստատում եմ · ամբողջը · ≈ $"+str(whole), "whole"))
+        info = ("👄 Lipsync · առանց նոր թարգմանության\n" + total +
+                "\nԳինը մոտավոր է՝ մինչև 1080p, $3.30/րոպե։ Վերջնական ծախսը կախված է հաշվի սակագնից։\n\n")
+        if not remaining(DATABASE, cfg.limit):
+            queue.jobs.pop(token, None)
+            await status.edit_text(info + "Օրական փորձերն ավարտվել են։ Նորից պատասխանիր ֆայլին /sync-ով "
+                                   "00:00 UTC-ից հետո։ Այս ստուգումը կրեդիտ չծախսեց։")
+            return
+        if queue.find(token, job.uid) is not job:
+            await status.edit_text("Հարցումը փոխվել կամ ավարտվել է։ Նորից գրիր /sync։")
+            return
+        job.sync_duration = seconds
+        await status.edit_text(info + "Կուղարկվեն ընտրված հատվածի պատկերը և առաջին ձայնուղին։ "
+                               "ElevenLabs-ը կփոխի շուրթերի շարժումը և կարող է պահել նյութը։ "
+                               "Ընտրած տարբերակը կօգտագործի մեկ օրական փորձ և կարող է ծախսել կրեդիտներ։ "
+                               "Հաստատիր, եթե ունես մարդկանց պատկերի ու ձայնի փոփոխման թույլտվությունը։\n\n"
+                               "Նախ միացրու API keys → Lipsync → Write։",
+                               reply_markup=keyboard(token, options))
+    except (MediaError, TelegramAPIError, OSError, TimeoutError) as error:
+        queue.jobs.pop(token, None)
+        note = str(error) if isinstance(error, MediaError) else "Չստացվեց ստանալ MP4-ը։ Նորից ուղարկիր ֆայլը։"
+        await status.edit_text(note + "\nElevenLabs-ին ոչինչ չի ուղարկվել։")
+    finally:
+        queue.busy = False
+
+
+async def process_sync(bot, status, job, action, cfg):
+    sent = False
+    delivered = False
+    seconds = lipsync.SAMPLE if action == "first5" else job.sync_duration
+    try:
+        if not cfg.can_pay(job.uid) or not job.reviewing or not 0 < seconds <= job.sync_duration:
+            raise DubbingError("Մշակումը փակ է։")
+        await status.edit_text("Պատրաստում եմ պատկերը և առաջին ձայնուղին…")
+        with TemporaryDirectory(prefix="vox-sync-") as tmp:
+            src = Path(tmp) / "dub.mp4"
+            await bot.download(job.file_id, destination=src, timeout=90)
+            staged = await asyncio.to_thread(lipsync.prepare, src, seconds)
+            await status.edit_text("👄 Հարմարեցնում եմ շուրթերի շարժումը։ Սա կարող է մի քանի րոպե տևել։")
+            reserve(DATABASE, cfg.limit)
+            sent = True
+            video = await lipsync.sync(cfg.key, staged)
+            out = await asyncio.to_thread(lipsync.restore_audio, src, video, seconds)
+            await status.answer_document(FSInputFile(out), request_timeout=120,
+                                         caption=f"👄 VoxBridge · AI Lipsync · {seconds:g} վրկ\n"
+                                         "Շուրթերի շարժումը փոփոխված է։ Պահված է ուղարկածդ ձայնը։")
+            delivered = True
+            preview = await asyncio.to_thread(lipsync.comparison, staged, out)
+            await status.answer_video(FSInputFile(preview), request_timeout=90, supports_streaming=True,
+                                      caption="Ձախում՝ մինչև փոփոխությունը։ Աջում՝ AI Lipsync-ից հետո։")
+        note = "Պատրաստ է։ Համեմատության համար լրացուցիչ կրեդիտ չծախսվեց։"
+    except Exception as error:
+        print("Lipsync:", type(error).__name__)
+        if delivered:
+            note = "Շտկված MP4-ն ուղարկված է։ Համեմատության հոլովակը չստացվեց։"
+        else:
+            note = str(error) if isinstance(error, (MediaError, DubbingError)) else "Lipsync-ը չավարտվեց։"
+            note += ("\nՍտուգիր ծախսը նորից փորձելուց առաջ։" if sent else
+                     "\nElevenLabs-ին ոչինչ չի ուղարկվել։")
+    try:
+        await status.edit_text(note)
+    except TelegramAPIError:
+        pass
+
+
+async def process(bot, status, job, cfg, database):
+    sent = False
+    try:
+        await status.edit_text("Ստուգում եմ ֆայլն ու առանձնացնում ձայնը…")
+        with TemporaryDirectory(prefix="dubbot-") as tmp:
+            src = Path(tmp) / ("source" + job.suffix)
+            await bot.download(job.file_id, destination=src, timeout=90)
+            wav, seconds = await asyncio.to_thread(extract, src)
+            if quote(seconds, job.model) > quote(job.seconds, job.model):
+                raise MediaError("Իրական տևողությունը մեծացնում է հաշվարկված գինը։ Ուղարկիր որպես ֆայլ։")
+            if not cfg.can_pay(job.uid):
+                raise DubbingError("Վճարովի մշակումը փակ է։")
+            await status.edit_text("Ձայնը պատրաստ է։ Սկսում եմ կրկնօրինակումը։ Սա կարող է մի քանի րոպե տևել։")
+            reserve(database, cfg.limit)
+            sent = True
+            track = await dub(cfg.key, wav, job.lang, job.model)
+            out = await asyncio.to_thread(render, src, track, job.lang)
+            label = f"AI կրկնօրինակում · {LANGS[job.lang][0]} · {job.model}"
+            if out.suffix == ".mp4":
+                await status.answer_document(FSInputFile(out), request_timeout=120,
+                    caption=label + "\nԲնօրինակ ձայնը նույնպես կա։ VLC → Audio → Audio Track։"
+                    "\n👄 Շուրթերի շարժումը շտկելու համար պատասխանիր այս ֆայլին /sync հրամանով։")
+            else:
+                await status.answer_audio(FSInputFile(out), caption=label, request_timeout=120)
+        note = "Պատրաստ է։ Նոր փորձի համար ուղարկիր հաջորդ ֆայլը։"
+    except (DubbingError, MediaError) as error:
+        note = str(error) + (RECHECK if sent else "\nElevenLabs-ին հարցում չի ուղարկվել։")
+    except Exception as error:
+        # Avoid exposing tokens, signed URLs, chat content or upstream bodies.
+        print("Job error:", type(error).__name__)
+        note = "Չստացվեց ավարտել։" + (RECHECK if sent else "\nElevenLabs-ին հարցում չի ուղարկվել։")
+    try:
+        await status.edit_text(note)
+    except TelegramAPIError:
+        pass
+
+
+def handlers(cfg):
+    router, queue = Router(), Queue()
+    router.message.filter(F.chat.type == ChatType.PRIVATE)
+
+    @router.message(Command("id"))
+    async def identify(message: Message):
+        await message.answer(f"Քո Telegram ID-ն՝ {message.from_user.id}")
+
+    @router.message(Command("start", "help"))
+    async def start(message: Message):
+        active = cfg.can_pay(message.from_user.id)
+        mode = "Վճարովի փորձ՝ միայն քո հաստատմամբ։" if active else "Միայն գնի հաշվարկ։ Մշակումը փակ է։"
+        extra = "\n\n" + SYNC_HELP + "\nՕրական մնացած փորձերը՝ /limit։" if active else ""
+        await message.answer(f"🎧 VoxBridge AI  ·  {mode}\n\n{RULES}{extra}\n\nՔո ID-ն իմանալու համար գրիր /id։")
+
+    @router.message(Command("limit"))
+    async def allowance(message: Message):
+        if cfg.can_pay(message.from_user.id):
+            await message.answer(f"Այսօր մնացել է {remaining(DATABASE, cfg.limit)} փորձ՝ {cfg.limit}-ից։ "
+                                 "Dubbing-ն ու Lipsync-ը նույն սահմանն ունեն։ Թարմացումը՝ 00:00 UTC։")
+        else:
+            await message.answer("Միայն գնի հաշվարկ։")
+
+    @router.message(Command("sync"))
+    async def sync_reply(message: Message, bot: Bot):
+        uid = message.from_user.id
+        if not cfg.can_pay(uid):
+            await message.answer("Lipsync-ը հասանելի է միայն միացված վճարովի ռեժիմի սեփականատիրոջը։")
+            return
+        original = message if message.video or message.document else message.reply_to_message
+        if not original or original.chat.id != uid:
+            await message.answer(SYNC_HELP)
+            return
+        try:
+            job = parse_file(original, owner=uid)
+            if job.suffix != ".mp4":
+                raise MediaError("Շուրթերի համար պետք է MP4 տեսանյութ՝ ձայնով։")
+        except MediaError as err:
+            await message.answer(str(err))
+            return
+        job.reviewing = True
+        token = queue.issue(job)
+        status = await message.answer("👄 Ստուգում եմ հոլովակը…")
+        await review_sync(bot, status, job, token, queue, cfg)
+
+    @router.message()
+    async def receive(message: Message):
+        try:
+            job = parse_file(message)
+        except MediaError as err:
+            await message.answer(str(err))
+            return
+        token = queue.issue(job)
+        menu = keyboard(token, [(v[0], k) for k, v in LANGS.items()], 2)
+        if job.suffix == ".mp4" and cfg.can_pay(job.uid):
+            menu.inline_keyboard.insert(-1, [InlineKeyboardButton(
+                text="👄 Հարմարեցնել շուրթերը · պահել այս ձայնը", callback_data=f"{token}:sync")])
+        await message.answer("Ո՞ր լեզվով լսենք։", reply_markup=menu)
+
+    @router.callback_query(F.data.contains(":"))
+    async def choose(callback: CallbackQuery, bot: Bot):
+        uid, msg = callback.from_user.id, callback.message
+        token, action = callback.data.split(":", 1)
+        job = queue.find(token, uid)
+        if not job or not isinstance(msg, Message) or msg.chat.id != uid:
+            await callback.answer("Կոճակն այլևս ակտիվ չէ։ Նորից ուղարկիր ֆայլը։", show_alert=True)
+            return
+        if action == "cancel":
+            queue.jobs.pop(token, None)
+            await callback.answer()
+            await msg.edit_text("Չեղարկված է։ ElevenLabs-ին ոչինչ չի ուղարկվել։")
+        elif action == "sync" and not job.reviewing and not job.lang and job.suffix == ".mp4" and cfg.can_pay(uid):
+            job.reviewing = True
+            await callback.answer()
+            await review_sync(bot, msg, job, token, queue, cfg)
+        elif action in ("first5", "whole"):
+            selected = queue.claim_sync(token, uid, cfg, action)
+            if not selected:
+                await callback.answer("Հարցումը փակ է կամ մշակումն ընթացքի մեջ է։", show_alert=True)
+                return
+            try:
+                await callback.answer()
+                await process_sync(bot, msg, selected, action, cfg)
+            finally:
+                queue.busy = False
+        elif action in LANGS and not job.lang and not job.reviewing:
+            job.lang = action
+            await callback.answer()
+            choices = [(f"{m}  ·  ≈ ${quote(job.seconds, m)}", m) for m in MODELS]
+            await msg.edit_text(f"{LANGS[action][0]} · հաշվարկը՝ {job.seconds} վրկ-ի համար։\n"
+                                "Եթե ֆայլի տևողությունը նշված չէ, հաշվարկում եմ 60 վրկ-ի համար։\n"
+                                "v1-ի հաշվարկում վերցված է ավելի բարձր գինը՝ $0.50/րոպե։\n"
+                                "Ընտրիր ձայնավորման մոդելը։", reply_markup=keyboard(token, choices))
+        elif action in MODELS and job.lang and not job.model:
+            job.model = action
+            price = quote(job.seconds, action)
+            await callback.answer()
+            summary = (f"{LANGS[job.lang][0]} · {action} · մոտ ${price}\n"
+                       "Սա գնահատական է։ Վերջնական գինը կախված է ElevenLabs-ի քո սակագնից։\n\n")
+            if not cfg.can_pay(uid):
+                queue.jobs.pop(token, None)
+                await msg.edit_text(summary + "Սա միայն հաշվարկ է։ Ֆայլը չի ներբեռնվել բոտի կողմից։ "
+                                    "ElevenLabs-ին ոչինչ չի ուղարկվել։")
+                return
+            await msg.edit_text(summary + "ElevenLabs-ին կուղարկվի ձայնը։ Նախագիծը կարող է պահպանվել այնտեղ։ "
+                                "Վճարը կարող է գանձվել ստեղծման պահին՝ մինչև արդյունքը ստանալը։ "
+                                "Հաստատելով նշում ես, որ ունես նյութի և խոսողների ձայների օգտագործման թույլտվությունը։",
+                                reply_markup=keyboard(token, [(f"Հաստատում եմ · ≈ ${price}", "pay")]))
+        elif action == "pay":
+            selected = queue.claim(token, uid, cfg)
+            if not selected:
+                await callback.answer("Հարցումը փակ է կամ մեկ այլ ֆայլ է մշակվում։", show_alert=True)
+                return
+            try:
+                await callback.answer()
+                await process(bot, msg, selected, cfg, DATABASE)
+            finally:
+                queue.busy = False
+        else:
+            await callback.answer("Կոճակն այլևս ակտիվ չէ։")
+
+    return router
+
+
+async def main():
+    env = dotenv_values(ROOT / ".env", interpolate=False)
+    token = (env.get("TELEGRAM_TOKEN") or "").strip()
+    cfg = Settings(int(env.get("OWNER_ID") or 0), (env.get("ELEVENLABS_API_KEY") or "").strip(),
+                   env.get("PAID_ENABLED") == "1", int(env.get("DAILY_LIMIT") or 1))
+    if not token:
+        print("Բացիր .env ֆայլը և լրացրու TELEGRAM_TOKEN-ը։")
+        return
+    if cfg.enabled and not cfg.can_pay(cfg.owner):
+        print("Վճարովի ռեժիմի համար ստուգիր OWNER_ID, DAILY_LIMIT և ELEVENLABS_API_KEY դաշտերը։")
+        return
+    dp = Dispatcher()
+    dp.include_router(handlers(cfg))
+    async with Bot(token=token) as bot:
+        me = await bot.get_me()
+        print(f"@{me.username} ·", "Հաստատմամբ վճարովի փորձ" if cfg.enabled else "Միայն գնի հաշվարկ")
+        print("Դադարեցնելու համար՝ Ctrl+C")
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), close_bot_session=False)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception as error:
+        print("Չստացվեց մեկնարկել։ Ստուգիր .env-ը և կապը Telegram-ի հետ։", type(error).__name__)
+        sys.exit(1)

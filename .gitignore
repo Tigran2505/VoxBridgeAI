@@ -1,0 +1,11 @@
+.venv/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.sqlite3*
+*.mp3
+*.mp4
+*.flac
+*.wav
+*.m4a

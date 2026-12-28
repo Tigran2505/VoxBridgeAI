@@ -1,0 +1,30 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+chcp 65001 >nul
+set "PYTHONUTF8=1"
+if exist ".venv\Scripts\python.exe" goto check
+if not exist "%LocalAppData%\Programs\Python\Python311\python.exe" goto trylauncher
+"%LocalAppData%\Programs\Python\Python311\python.exe" -m venv .venv
+if errorlevel 1 goto fail
+goto install
+:trylauncher
+py -3.11 -m venv .venv
+if errorlevel 1 goto fail
+goto install
+:check
+".venv\Scripts\python.exe" -B -c "from importlib.util import find_spec; raise SystemExit(0 if all(find_spec(n) for n in ('aiogram','aiohttp','dotenv','imageio_ffmpeg')) else 1)"
+if not errorlevel 1 goto launch
+:install
+".venv\Scripts\python.exe" -m ensurepip --upgrade
+if errorlevel 1 goto fail
+".venv\Scripts\python.exe" -m pip install -r requirements.txt
+if errorlevel 1 goto fail
+:launch
+".venv\Scripts\python.exe" -B setup_bot.py
+if errorlevel 1 goto fail
+exit /b 0
+:fail
+echo Setup stopped. Check Python 3.11, dependencies and internet access. See START-HERE.html.
+pause
+exit /b 1
