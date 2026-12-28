@@ -36,10 +36,36 @@ def remaining(db: Path, daily_limit: int) -> int:
         return max(0, daily_limit - (row[0] if row else 0))
 
 
-def reserve(db: Path, daily_limit: int):
+def grant_economy_trial(db: Path, utc_day: str):
+    """Local operator action only. Retrying the grant cannot restore a used trial."""
+    with contextlib.closing(sqlite3.connect(db)) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        if con.execute("SELECT date('now')").fetchone()[0] != utc_day:
+            raise ValueError("The UTC day changed")
+        con.execute("CREATE TABLE IF NOT EXISTS economy_trial "
+                    "(day TEXT PRIMARY KEY, used INTEGER NOT NULL CHECK (used IN (0,1)))")
+        con.execute("INSERT OR IGNORE INTO economy_trial(day,used) VALUES (?,0)", (utc_day,))
+
+
+def _has_trial(con):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='economy_trial'").fetchone()
+
+
+def economy_trial(db: Path) -> bool:
+    if not db.exists():
+        return False
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        return bool(_has_trial(con) and con.execute(
+            "SELECT 1 FROM economy_trial WHERE day=date('now') AND used=0").fetchone())
+
+
+def reserve(db: Path, daily_limit: int, *, economy=False):
     """Count attempts before sending. No media, user IDs, keys or URLs in this DB."""
     with contextlib.closing(sqlite3.connect(db)) as con, con:
         con.execute("BEGIN IMMEDIATE")
+        if economy and daily_limit > 0 and _has_trial(con):
+            if con.execute("UPDATE economy_trial SET used=1 WHERE day=date('now') AND used=0").rowcount:
+                return
         con.execute("CREATE TABLE IF NOT EXISTS usage (day TEXT PRIMARY KEY, attempts INTEGER NOT NULL)")
         con.execute("INSERT OR IGNORE INTO usage VALUES (date('now'),0)")
         changed = con.execute("UPDATE usage SET attempts=attempts+1 WHERE day=date('now') AND attempts<?",

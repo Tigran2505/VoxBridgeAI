@@ -19,7 +19,7 @@ import lipsync
 import eco_config
 import eco_model
 import video_links
-from dubbing import DubbingError, MODELS, dub, quote, reserve, remaining
+from dubbing import DubbingError, MODELS, dub, quote, reserve, remaining, economy_trial
 from media import LANGS, MAX_BYTES, MAX_SECONDS, MediaError, extract, render
 
 ROOT = Path(__file__).resolve().parent
@@ -311,7 +311,7 @@ async def economy_flow(bot, msg, selected, action, cfg, queue):
                 async def reserve_analysis():
                     nonlocal requested
                     await msg.edit_text("Gemini-ով որոշում եմ խոսողներին, խոսքի ժամանակներն ու թարգմանությունը։")
-                    reserve(DATABASE, cfg.limit)
+                    reserve(DATABASE, cfg.limit, economy=True)
                     requested = True
 
                 plan = await economy.plan_audio(wav, selected.lang, keys, reserve_analysis)
@@ -374,8 +374,9 @@ def handlers(cfg):
     @router.message(Command("limit"))
     async def allowance(message: Message):
         if cfg.allowed(message.from_user.id):
-            await message.answer(f"Այսօր մնացել է {remaining(DATABASE, cfg.limit)} փորձ՝ {cfg.limit}-ից։ "
-                                 "Economy-ն, Dubbing-ն ու Lipsync-ը նույն սահմանն ունեն։ Թարմացումը՝ 00:00 UTC։")
+            extra = "\n🟢 Միայն Economy-ի համար կա 1 հավելյալ փորձ։" if economy_trial(DATABASE) else ""
+            await message.answer(f"Ընդհանուր օրական փորձեր՝ {remaining(DATABASE, cfg.limit)}/{cfg.limit}։"
+                                 + extra + "\nՍահմանը թարմանում է 00:00 UTC-ին։")
         else:
             await message.answer("Միայն գնի հաշվարկ։")
 
@@ -447,7 +448,9 @@ def handlers(cfg):
             note = (f"✅ {clip.source} · {clip.seconds:.1f} վրկ · {len(clip.data)/1_000_000:.1f} ՄԲ\n"
                     "Հոլովակը պատրաստ է։ Ընտրիր լեզուն ու մոդելը։ Գինը կհաստատես առանձին։\n"
                     "Կոճակները գործում են 10 րոպե։")
-            if not remaining(DATABASE, cfg.limit):
+            if economy_trial(DATABASE):
+                note += "\n🟢 Economy-ի համար կա 1 հավելյալ փորձ։"
+            elif not remaining(DATABASE, cfg.limit):
                 note += "\nԱյսօրվա փորձերն ավարտվել են։ Գինը կարող ես տեսնել հիմա։ Նոր փորձ՝ 00:00 UTC-ից հետո։"
             await status.edit_text(note, reply_markup=language_menu(job))
         finally:
@@ -514,7 +517,8 @@ def handlers(cfg):
             job.model = "econ"
             keys = eco_config.load()
             await callback.answer()
-            if not keys.ready or not eco_model.installed() or not remaining(DATABASE, cfg.limit):
+            bonus = economy_trial(DATABASE)
+            if not keys.ready or not eco_model.installed() or not (bonus or remaining(DATABASE, cfg.limit)):
                 queue.jobs.pop(token, None)
                 info = economy_status() if not keys.ready or not eco_model.installed() else "Այսօրվա փորձերն ավարտվել են։"
                 await msg.edit_text(ECO_HELP + "\n\n" + info)
@@ -523,8 +527,9 @@ def handlers(cfg):
             rate = ("Փորձնական Fish S3 Pro Free · 0 USD։ Վճարովի ռեժիմին անցում չի լինի։"
                     if keys.model == eco_config.FREE else
                     "Fish S3 Pro · մինչև 4000 բայթ, մոտ 0.06 USD առավելագույնը՝ ըստ տեքստի։")
+            attempt = "մեկ հավելյալ Economy փորձ" if bonus else "մեկ օրական փորձ"
             await msg.edit_text(f"🟢 {LANGS[job.lang][0]} · մինչև {job.seconds} վրկ\n{rate}\n\n"
-                                "1. Խոսքի ձայնուղին կուղարկվի Gemini-ին։ Այս քայլը կօգտագործի մեկ օրական փորձ։ "
+                                f"1. Խոսքի ձայնուղին կուղարկվի Gemini-ին։ Այս քայլը կօգտագործի {attempt}։ "
                                 "Gemini-ի գումարը կախված է քո սակագնից։\n"
                                 "2. Ցույց կտամ թարգմանության սկիզբն ու Fish-ի գինը։ Առանձին կհաստատես ձայնավորումը։\n"
                                 "Հաստատիր միայն եթե նյութն ու ձայները մշակելու և նմանակելու թույլտվություն ունես։",
@@ -538,7 +543,7 @@ def handlers(cfg):
             queue.jobs.pop(token, None)
             try:
                 await callback.answer()
-                if action == "analyze" and not remaining(DATABASE, cfg.limit):
+                if action == "analyze" and not (economy_trial(DATABASE) or remaining(DATABASE, cfg.limit)):
                     await msg.edit_text("Այսօրվա փորձերն ավարտվել են։")
                     return
                 await economy_flow(bot, msg, job, action, cfg, queue)

@@ -13,6 +13,9 @@ import msgpack
 import numpy as np
 
 import bot
+import dubbing
+import sqlite3
+from datetime import datetime, timezone
 import eco_config
 import economy as ec
 from media import MediaError, ffmpeg
@@ -117,6 +120,29 @@ class API(unittest.IsolatedAsyncioTestCase):
 
 
 class Guardrails(unittest.TestCase):
+    def test_scoped_one_time_trial(self):
+        with TemporaryDirectory() as folder:
+            db = Path(folder) / "usage.db"
+            day = datetime.now(timezone.utc).date().isoformat()
+            dubbing.reserve(db, 1)
+            self.assertFalse(dubbing.economy_trial(db))
+            dubbing.grant_economy_trial(db, day)
+            self.assertTrue(dubbing.economy_trial(db))
+            self.assertEqual(dubbing.remaining(db, 1), 0)
+            with self.assertRaises(dubbing.DubbingError):
+                dubbing.reserve(db, 1)
+            dubbing.reserve(db, 1, economy=True)
+            dubbing.grant_economy_trial(db, day)
+            self.assertFalse(dubbing.economy_trial(db))
+            with self.assertRaises(dubbing.DubbingError):
+                dubbing.reserve(db, 1, economy=True)
+            with sqlite3.connect(db) as con:
+                con.execute("UPDATE economy_trial SET used=0,day=date('now','-1 day')")
+                con.execute("UPDATE usage SET day=date('now','-1 day')")
+            con.close()
+            self.assertFalse(dubbing.economy_trial(db))
+            self.assertEqual(dubbing.remaining(db, 1), 1)
+
     def test_config(self):
         with TemporaryDirectory() as t, patch.object(eco_config,"FILE",Path(t)/".env.economy"):
             self.assertFalse(eco_config.load().ready)
