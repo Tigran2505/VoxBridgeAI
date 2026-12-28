@@ -44,18 +44,32 @@ def extract(src: Path) -> tuple[Path, float]:
     wav = src.with_name("speech.wav")
     report = ffmpeg(*source_args(src), "-map", "0:a:0", "-vn", "-sn", "-dn",
                     "-t", MAX_SECONDS + 1, "-ac", 2, "-ar", 44100, "-c:a", "pcm_s16le", wav)
-    with wave.open(str(wav), "rb") as data:
-        seconds = data.getnframes() / data.getframerate()
-    if not 0.5 <= seconds <= MAX_SECONDS:
-        raise MediaError("Ուղարկիր 0.5–60 վայրկյան տևողությամբ ֆայլ։")
+    duration_seconds = None
     if src.suffix == ".mp4":
         header = report.partition("Stream mapping:")[0]
         duration = re.search(r"Duration: (\d+):(\d+):([\d.]+)", header)
         if not duration or not re.search(r"Video: (h264|hevc|mpeg4)\b", header):
             raise MediaError("Ընտրիր սովորական MP4՝ H.264, HEVC կամ MPEG-4 պատկերով։")
         h, m, s = map(float, duration.groups())
-        if 3600*h + 60*m + s > MAX_SECONDS:
+        duration_seconds = 3600*h + 60*m + s
+        if duration_seconds > MAX_SECONDS:
             raise MediaError("Տեսանյութը 60 վայրկյանից երկար է։")
+    # A decoded AAC frame can include padding beyond the end of an MP4. Remove
+    # only that tail from the WAV so a 60.00 s clip still fits the duration cap.
+    trimmed = None
+    with wave.open(str(wav), "rb") as data:
+        rate = data.getframerate()
+        seconds = data.getnframes() / rate
+        if duration_seconds is not None and 0 < seconds - duration_seconds <= 0.05:
+            frames = round(duration_seconds * rate)
+            params, trimmed = data.getparams(), data.readframes(frames)
+            seconds = frames / rate
+    if not 0.5 <= seconds <= MAX_SECONDS:
+        raise MediaError("Ուղարկիր 0.5–60 վայրկյան տևողությամբ ֆայլ։")
+    if trimmed is not None:
+        with wave.open(str(wav), "wb") as target:
+            target.setparams(params)
+            target.writeframes(trimmed)
     return wav, seconds
 
 

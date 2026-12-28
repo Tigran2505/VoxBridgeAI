@@ -1,6 +1,7 @@
 """Private Telegram pilot for short, authorized clips. Run with Python 3.11+."""
 import asyncio
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import secrets
 import sys
@@ -15,6 +16,7 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, Inli
 from dotenv import dotenv_values
 
 import lipsync
+import video_links
 from dubbing import DubbingError, MODELS, dub, quote, reserve, remaining
 from media import LANGS, MAX_BYTES, MAX_SECONDS, MediaError, extract, render
 
@@ -30,6 +32,22 @@ RULES = ("Ուղարկիր քո MP4 տեսանյութը կամ MP3/M4A ձայն
 RECHECK = ("\n\nՍտուգիր ElevenLabs-ի նախագծերն ու ծախսը, նախքան նորից ուղարկելը։ "
            "Հարցումը կարող է արդեն վճարված լինել։")
 MIME = {"video/mp4": ".mp4", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/mpeg": ".mp3"}
+LINK_ALTERNATIVES = {
+    "file": ("📎 Ուղարկել ֆայլ", "Սեղմիր 📎 → File / Файл ու ընտրիր MP4-ը։ "
+             "Երկար ֆայլից մինչև 60 վրկ և 19 ՄԲ հատված ստանալու համար համակարգչում բացիր DubBot → CLIP.cmd։"),
+    "other": ("🔗 Փորձել այլ հղում", "Պարզապես ուղարկիր մեկ այլ հանրային հղում։ "
+              "Եթե հնարավոր է, ընտրիր հենց հոլովակի էջը կամ ֆայլի ներբեռնման հղումը։"),
+    "audio": ("🎧 Ուղարկել միայն ձայնը", "Կարող ես 📎-ով ուղարկել MP3 կամ M4A ֆայլ՝ մինչև 60 վրկ ու 19 ՄԲ։ "
+              "Կստանաս թարգմանված MP3։"),
+}
+
+
+async def link_failure(status, reason):
+    rows = [[InlineKeyboardButton(text=label, callback_data="alternative_"+key)]
+            for key, (label, _) in LINK_ALTERNATIVES.items()]
+    await status.edit_text("Չկարողացա ներբեռնել ու պատրաստել տեսանյութը։\n" + reason +
+                           "\n\nԿրեդիտ ու օրական փորձ չծախսվեց։ Ընտրիր՝ ինչպես շարունակենք։",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @dataclass(frozen=True)
@@ -54,6 +72,7 @@ class Job:
     model: str = ""
     sync_duration: float = 0
     reviewing: bool = False
+    clip: video_links.Clip | None = None
 
 
 class Queue:
@@ -67,6 +86,10 @@ class Queue:
             self.jobs.pop(next(iter(self.jobs)))
         token = secrets.token_hex(8)
         self.jobs[token] = job
+        if job.clip is not None:
+            # Keep only the inspected bytes for this quote. Never redownload a changed link.
+            asyncio.get_running_loop().call_later(max(0, job.expires - time.monotonic()),
+                                                  self.jobs.pop, token, None)
         return token
 
     def find(self, token, uid):
@@ -115,6 +138,13 @@ def parse_file(message, *, owner=None):
                MIME[item.mime_type], duration, time.monotonic()+600)
 
 
+async def materialize(bot, job, src):
+    if job.clip is not None:
+        await asyncio.to_thread(src.write_bytes, job.clip.data)
+    else:
+        await bot.download(job.file_id, destination=src, timeout=90)
+
+
 async def review_sync(bot, status, job, token, queue, cfg):
     """Inspect locally. No provider access or quota reservation until explicit approval."""
     if job.suffix != ".mp4" or not cfg.can_pay(job.uid) or job.lang:
@@ -128,7 +158,7 @@ async def review_sync(bot, status, job, token, queue, cfg):
         await status.edit_text("Տեղում ստուգում եմ MP4-ը և հաշվում գինը։ ElevenLabs-ին ոչինչ չի ուղարկվել։")
         with TemporaryDirectory(prefix="vox-check-") as tmp:
             src = Path(tmp) / "dub.mp4"
-            await bot.download(job.file_id, destination=src, timeout=90)
+            await materialize(bot, job, src)
             seconds = await asyncio.to_thread(lipsync.inspect_video, src)
         whole = lipsync.price(seconds)
         sample = lipsync.price(lipsync.SAMPLE)
@@ -173,7 +203,7 @@ async def process_sync(bot, status, job, action, cfg):
         await status.edit_text("Պատրաստում եմ պատկերը և առաջին ձայնուղին…")
         with TemporaryDirectory(prefix="vox-sync-") as tmp:
             src = Path(tmp) / "dub.mp4"
-            await bot.download(job.file_id, destination=src, timeout=90)
+            await materialize(bot, job, src)
             staged = await asyncio.to_thread(lipsync.prepare, src, seconds)
             await status.edit_text("👄 Հարմարեցնում եմ շուրթերի շարժումը։ Սա կարող է մի քանի րոպե տևել։")
             reserve(DATABASE, cfg.limit)
@@ -208,7 +238,7 @@ async def process(bot, status, job, cfg, database):
         await status.edit_text("Ստուգում եմ ֆայլն ու առանձնացնում ձայնը…")
         with TemporaryDirectory(prefix="dubbot-") as tmp:
             src = Path(tmp) / ("source" + job.suffix)
-            await bot.download(job.file_id, destination=src, timeout=90)
+            await materialize(bot, job, src)
             wav, seconds = await asyncio.to_thread(extract, src)
             if quote(seconds, job.model) > quote(job.seconds, job.model):
                 raise MediaError("Իրական տևողությունը մեծացնում է հաշվարկված գինը։ Ուղարկիր որպես ֆայլ։")
@@ -251,7 +281,8 @@ def handlers(cfg):
     async def start(message: Message):
         active = cfg.can_pay(message.from_user.id)
         mode = "Վճարովի փորձ՝ միայն քո հաստատմամբ։" if active else "Միայն գնի հաշվարկ։ Մշակումը փակ է։"
-        extra = "\n\n" + SYNC_HELP + "\nՕրական մնացած փորձերը՝ /limit։" if active else ""
+        extra = ("\n\n" + video_links.HELP + "\n\n" + SYNC_HELP +
+                 "\nՕրական մնացած փորձերը՝ /limit։") if active else ""
         await message.answer(f"🎧 VoxBridge AI  ·  {mode}\n\n{RULES}{extra}\n\nՔո ID-ն իմանալու համար գրիր /id։")
 
     @router.message(Command("limit"))
@@ -284,6 +315,66 @@ def handlers(cfg):
         status = await message.answer("👄 Ստուգում եմ հոլովակը…")
         await review_sync(bot, status, job, token, queue, cfg)
 
+    def language_menu(job):
+        token = queue.issue(job)
+        menu = keyboard(token, [(v[0], k) for k, v in LANGS.items()], 2)
+        if job.suffix == ".mp4" and cfg.can_pay(job.uid):
+            menu.inline_keyboard.insert(-1, [InlineKeyboardButton(
+                text="👄 Հարմարեցնել շուրթերը · պահել այս ձայնը", callback_data=f"{token}:sync")])
+        return menu
+
+    @router.message(F.text)
+    async def receive_link(message: Message):
+        text = message.text.strip()
+        command, *args = text.split(maxsplit=1) or [""]
+        explicit = command.split("@", 1)[0].lower() == "/link"
+        if explicit:
+            text = args[0].strip() if args else ""
+        try:
+            text = video_links.shared_link(text)
+        except MediaError as err:
+            await message.answer(str(err))
+            return
+        if not text:
+            await message.answer(video_links.HELP if explicit else RULES + "\n\n" + video_links.HELP)
+            return
+        uid = message.from_user.id
+        if not cfg.can_pay(uid):
+            await message.answer("Հղումներով ներբեռնումը հասանելի է միայն բոտի սեփականատիրոջը։")
+            return
+        if queue.busy:
+            await message.answer("Այժմ մեկ հոլովակ է մշակվում։ Սպասիր ավարտին ու նորից ուղարկիր հղումը։")
+            return
+        queue.busy = True
+        try:
+            status = await message.answer("🔗 Փնտրում եմ հոլովակը։ Եթե այն հասանելի է, կներբեռնեմ ու կստուգեմ։ Կրեդիտ չի ծախսվում։")
+            try:
+                clip = await video_links.import_clip(text)
+            except MediaError as err:
+                await link_failure(status, str(err))
+                return
+            except Exception as err:
+                print("Link import:", type(err).__name__)
+                await link_failure(status, "Այս հղումից հոլովակ ստանալ չհաջողվեց։")
+                return
+            job = Job(uid, "", ".mp4", math.ceil(clip.seconds), time.monotonic()+600, clip=clip)
+            note = (f"✅ {clip.source} · {clip.seconds:.1f} վրկ · {len(clip.data)/1_000_000:.1f} ՄԲ\n"
+                    "Հոլովակը պատրաստ է։ Ընտրիր լեզուն ու մոդելը։ Գինը կհաստատես առանձին։\n"
+                    "Կոճակները գործում են 10 րոպե։")
+            if not remaining(DATABASE, cfg.limit):
+                note += "\nԱյսօրվա փորձերն ավարտվել են։ Գինը կարող ես տեսնել հիմա։ Նոր փորձ՝ 00:00 UTC-ից հետո։"
+            await status.edit_text(note, reply_markup=language_menu(job))
+        finally:
+            queue.busy = False
+
+    @router.callback_query(F.data.startswith("alternative_"))
+    async def explain_alternative(callback: CallbackQuery):
+        choice = LINK_ALTERNATIVES.get(callback.data.removeprefix("alternative_"))
+        if choice and isinstance(callback.message, Message) and callback.message.chat.id == callback.from_user.id:
+            await callback.answer(choice[1], show_alert=True)
+        else:
+            await callback.answer()
+
     @router.message()
     async def receive(message: Message):
         try:
@@ -291,12 +382,7 @@ def handlers(cfg):
         except MediaError as err:
             await message.answer(str(err))
             return
-        token = queue.issue(job)
-        menu = keyboard(token, [(v[0], k) for k, v in LANGS.items()], 2)
-        if job.suffix == ".mp4" and cfg.can_pay(job.uid):
-            menu.inline_keyboard.insert(-1, [InlineKeyboardButton(
-                text="👄 Հարմարեցնել շուրթերը · պահել այս ձայնը", callback_data=f"{token}:sync")])
-        await message.answer("Ո՞ր լեզվով լսենք։", reply_markup=menu)
+        await message.answer("Ո՞ր լեզվով լսենք։", reply_markup=language_menu(job))
 
     @router.callback_query(F.data.contains(":"))
     async def choose(callback: CallbackQuery, bot: Bot):
@@ -342,6 +428,11 @@ def handlers(cfg):
                 queue.jobs.pop(token, None)
                 await msg.edit_text(summary + "Սա միայն հաշվարկ է։ Ֆայլը չի ներբեռնվել բոտի կողմից։ "
                                     "ElevenLabs-ին ոչինչ չի ուղարկվել։")
+                return
+            if job.clip is not None and not remaining(DATABASE, cfg.limit):
+                queue.jobs.pop(token, None)
+                await msg.edit_text(summary + "Այսօրվա փորձերն ավարտվել են։ Նորից ուղարկիր հղումը "
+                                    "00:00 UTC-ից հետո։ ElevenLabs-ին ոչինչ չի ուղարկվել։")
                 return
             await msg.edit_text(summary + "ElevenLabs-ին կուղարկվի ձայնը։ Նախագիծը կարող է պահպանվել այնտեղ։ "
                                 "Վճարը կարող է գանձվել ստեղծման պահին՝ մինչև արդյունքը ստանալը։ "
