@@ -25,7 +25,8 @@ def make_clip(src: Path, out: Path, start: int, seconds: int):
     if out.suffix.lower() != ".mp4" or out.exists():
         raise MediaError("Պահելու համար ընտրիր նոր անուն՝ .mp4 վերջավորությամբ։")
     if start < 0 or not 1 <= seconds <= MAX_SECONDS:
-        raise MediaError("Ընտրիր 1–60 վրկ տևողություն։")
+        raise MediaError("Ընտրիր 1–120 վրկ տևողություն։")
+    bitrate = min(2_000_000, int(0.92 * MAX_BYTES * 8 / seconds) - 128_000)
     fit = ("scale=w='min(iw,if(gt(iw,ih),1280,720))':h='min(ih,if(gt(iw,ih),720,1280))'"
            ":force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,fps=25")
     with TemporaryDirectory(prefix="vox-cut-") as tmp:
@@ -33,7 +34,7 @@ def make_clip(src: Path, out: Path, start: int, seconds: int):
         ffmpeg("-protocol_whitelist", "file", "-ss", start, "-f", fmt, "-i", src.resolve(),
                "-map", "0:V:0", "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
                "-t", seconds, "-vf", fit, "-c:v", "libx264", "-pix_fmt", "yuv420p",
-               "-preset", "veryfast", "-crf", "21", "-maxrate", "2M", "-bufsize", "2M",
+               "-preset", "veryfast", "-crf", "21", "-maxrate", bitrate, "-bufsize", bitrate,
                "-c:a", "aac", "-ar", "48000", "-ac", 2, "-b:a", "128k",
                "-movflags", "+faststart", "-fs", MAX_BYTES + 1, stage)
         _, actual = extract(stage)
@@ -68,7 +69,7 @@ def main():
     start = ttk.Entry(frame)
     start.insert(0, "00:00:00")
     start.pack(fill="x", pady=(3, 10))
-    ttk.Label(frame, text="Տևողությունը վայրկյաններով  ·  1–60").pack(anchor="w")
+    ttk.Label(frame, text="Տևողությունը վայրկյաններով  ·  1–120").pack(anchor="w")
     length = ttk.Entry(frame)
     length.insert(0, "15")
     length.pack(fill="x", pady=(3, 12))
@@ -100,7 +101,7 @@ def main():
             if not 1 <= duration <= MAX_SECONDS:
                 raise ValueError
         except (MediaError, ValueError):
-            messagebox.showerror("VoxBridge", "Սկիզբը գրիր օրինակ 00:12:30, իսկ տևողությունը՝ 1–60 ամբողջ վայրկյան։")
+            messagebox.showerror("VoxBridge", "Սկիզբը գրիր օրինակ 00:12:30, իսկ տևողությունը՝ 1–120 ամբողջ վայրկյան։")
             return
         src = Path(source.get())
         path = filedialog.asksaveasfilename(initialdir=src.parent, defaultextension=".mp4",

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import wave
 
 from aiogram import Bot, Dispatcher
+from aiogram.methods import SendDocument
 from aiogram.types import Message, Update
 import msgpack
 import numpy as np
@@ -168,12 +169,41 @@ class Guardrails(unittest.TestCase):
 
 
 class Telegram(unittest.IsolatedAsyncioTestCase):
-    async def test_two_stage_approval(self):
+    async def test_delivery_timeout_does_not_report_fish_failure_or_retry(self):
+        selected = bot.Job(7, "file", ".mp4", 5, 0, lang="ru", model="econ",
+                           settings_version=KEYS.version(), plan=plan())
+        async with Bot("123:fake") as api:
+            msg = Message.model_validate({"message_id": 5, "date": 1730000000,
+                                          "chat": {"id": 7, "type": "private"}}).as_(api)
+            async def respond(client, method, **kwargs):
+                if isinstance(method, SendDocument):
+                    raise TimeoutError()
+                return msg
+
+            with patch.object(api.session, "make_request", side_effect=respond) as network, \
+                    patch.object(eco_config, "load", return_value=KEYS), \
+                    patch.object(bot, "materialize"), patch.object(ec, "generate", return_value=Path("out.mp4")) as generate:
+                await bot.economy_flow(api, msg, selected, "speak", bot.Settings(7, enabled=True), bot.Queue())
+            generate.assert_awaited_once()
+            self.assertEqual(sum(isinstance(c.args[1], SendDocument) for c in network.await_args_list), 1)
+            note = network.await_args.args[1].text
+            self.assertIn("Telegram", note)
+            self.assertNotIn("Fish", note)
+
+    async def test_paid_fish_requires_price_confirmation(self):
+        await self._approval_flow(eco_config.Keys(KEYS.gemini, KEYS.fish, eco_config.PAID))
+
+    async def test_free_fish_one_confirmation_and_long_timeout(self):
+        await self._approval_flow(KEYS)
+
+    async def _approval_flow(self, keys):
+        free = keys.model == eco_config.FREE
+        duration = 75 if free else 5
         dp=Dispatcher()
-        dp.include_router(bot.handlers(bot.Settings(7,"fake",True,1)))
+        dp.include_router(bot.handlers(bot.Settings(7, "" if free else "fake", True, 1)))
         msg={"message_id":5,"date":1730000000,"chat":{"id":7,"type":"private"},
              "from":{"id":7,"first_name":"Test","is_bot":False},
-             "video":{"file_id":"abc","file_unique_id":"def","duration":5,"mime_type":"video/mp4",
+             "video":{"file_id":"abc","file_unique_id":"def","duration":duration,"mime_type":"video/mp4",
                       "file_size":7000,"width":144,"height":96}}
         async def prepare(wav,lang,keys,callback):
             await callback()
@@ -181,8 +211,8 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
         async def get_file(bot,job,src):
             src.write_bytes(b"video")
         with TemporaryDirectory() as t, patch.object(bot,"DATABASE",Path(t)/"usage.db"), \
-             patch.object(eco_config,"load",return_value=KEYS), patch.object(bot.eco_model,"installed",return_value=True), \
-             patch.object(bot,"extract",return_value=(Path(t)/"audio.wav",5)), \
+             patch.object(eco_config,"load",return_value=keys), patch.object(bot.eco_model,"installed",return_value=True), \
+             patch.object(bot,"extract",return_value=(Path(t)/"audio.wav",duration)), \
              patch.object(bot,"materialize",side_effect=get_file), patch.object(ec,"plan_audio",side_effect=prepare) as review, \
              patch.object(ec,"generate",return_value=Path(t)/"out.mp4") as produce, \
              patch.object(bot,"dub") as old:
@@ -199,18 +229,29 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
                           "from":dict(msg["from"],id=uid),"data":value}
                     await dp.feed_update(api,Update(update_id=8,callback_query=data))
                 await click(button("ru"))
-                await click(button("econ"))
-                approve=button("analyze")
+                approve=button("econ")
+                choices = [b.callback_data.split(":")[1] for row in network.await_args.args[1].reply_markup.inline_keyboard for b in row]
+                self.assertEqual("v1" in choices, not free)
+                self.assertNotIn("analyze", choices)
+                self.assertIn("Gemini", network.await_args.args[1].text)
                 await click(approve,8)
                 review.assert_not_called()
                 await click(approve)
-                confirm=button("speak")
-                self.assertNotEqual(confirm.split(":")[0],approve.split(":")[0])
                 self.assertEqual(bot.remaining(bot.DATABASE,1),0)
-                produce.assert_not_called()
-                await click(approve)
-                await click(confirm)
-                await click(confirm)
+                if free:
+                    produce.assert_awaited_once()
+                    await click(approve)
+                else:
+                    confirm=button("speak")
+                    self.assertNotEqual(confirm.split(":")[0],approve.split(":")[0])
+                    produce.assert_not_called()
+                    await click(approve)
+                    await click(confirm)
+                    await click(confirm)
                 review.assert_awaited_once()
                 produce.assert_awaited_once()
                 old.assert_not_called()
+                uploads = [c for c in network.await_args_list if isinstance(c.args[1], SendDocument)]
+                self.assertEqual(len(uploads), 1)
+                self.assertEqual(uploads[0].kwargs["timeout"], 3600 if free else 1800)
+                self.assertNotIn("request_timeout", uploads[0].args[1].model_extra or {})

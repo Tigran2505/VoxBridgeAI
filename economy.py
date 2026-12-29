@@ -1,4 +1,4 @@
-"""One timed Gemini translation, then individually approved Fish voice rendering."""
+"""Timed Gemini translation and Fish voice rendering for an approved clip."""
 import asyncio
 import base64
 from dataclasses import dataclass, field
@@ -16,7 +16,7 @@ import numpy as np
 
 import eco_config
 import eco_model
-from media import MediaError, ffmpeg, render
+from media import SHORT_SECONDS, MediaError, ffmpeg, render
 from stems import RATE, read_pcm, save_pcm
 
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent"
@@ -218,7 +218,7 @@ def separate(wav):
 
 
 def client():
-    return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120, sock_connect=15),
+    return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300, sock_connect=15),
                                  trust_env=False, cookie_jar=aiohttp.DummyCookieJar())
 
 
@@ -297,11 +297,13 @@ async def generate(src, plan, keys):
         raise MediaError("Կարգավորումները փոխվել են։ Նորից ստուգիր գինը։")
     tracks = np.zeros_like(plan.bed)
     async with client() as session:
-        async with asyncio.timeout(900):
+        # Fish renders lines sequentially. This budget is separate from Telegram delivery.
+        async with asyncio.timeout(1800 if len(plan.bed) <= SHORT_SECONDS * RATE else 3600):
             for i, line in enumerate(plan.lines):
                 raw = await say(session, keys, plan, line)
                 start, end = line.bounds
                 end = min(end, len(tracks))
                 voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start)
                 tracks[start:start+len(voice)] += voice
+                print(f"Fish Audio: segment {i + 1}/{len(plan.lines)} ready")
     return await asyncio.to_thread(finish_mix, src, plan, tracks)

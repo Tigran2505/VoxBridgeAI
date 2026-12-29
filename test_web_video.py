@@ -56,7 +56,9 @@ class LocalCut(TestCase):
                 clip_tool.make_clip(src, out, 0, 15)
             self.assertEqual(out.read_bytes(), output)
             self.assertEqual(src.read_bytes(), original)
-            for start, seconds in ((0, 61), (65, 30)):
+            long = Path(tmp) / "long.mp4"
+            self.assertAlmostEqual(clip_tool.make_clip(src, long, 0, 65), 65, delta=.04)
+            for start, seconds in ((0, 121), (65, 30)):
                 bad = Path(tmp) / "bad.mp4"
                 with self.assertRaises(MediaError):
                     clip_tool.make_clip(src, bad, start, seconds)
@@ -117,7 +119,7 @@ class WebFlow(IsolatedAsyncioTestCase):
 
     async def test_reject_movie_before_downloading_or_selecting_a_trailer(self):
         for metadata in (b'<meta property="video:duration" content="5400">',
-                         b'<meta itemprop="duration" content="PT1M0.5S">',
+                         b'<meta itemprop="duration" content="PT2M0.5S">',
                          b'<script type="application/ld+json">'
                          b'{"@type":"VideoObject","duration":"PT2H15M"}</script>'):
             client=Client({BASE:metadata+b'<video src="/trailer.mp4"></video>'})
@@ -125,7 +127,7 @@ class WebFlow(IsolatedAsyncioTestCase):
                 await web.resolve_page(web.Web(client), URL(BASE))
             self.assertEqual(str(err.exception), links.LENGTH)
             self.assertEqual(len(client.calls), 1)
-        web.check_duration("PT1M")
+        web.check_duration("PT2M")
         web.check_duration("60")
 
     async def test_challenge_message_without_retry(self):
@@ -176,7 +178,7 @@ class WebFlow(IsolatedAsyncioTestCase):
         data=b'#EXTM3U\n#EXTINF:2,\nx.ts\n#EXTINF:2,\ny.ts\n#EXT-X-ENDLIST'
         client=Client({'https://example.org/x.ts':b"a",'https://example.org/y.ts':b"b"})
         self.assertEqual(await web.vod(web.Web(client), URL(BASE), data), b"ab")
-        for bad in (data.replace(b"#EXT-X-ENDLIST",b""), data.replace(b"2,",b"61,"),
+        for bad in (data.replace(b"#EXT-X-ENDLIST",b""), data.replace(b"2,",b"121,"),
                     b'#EXT-X-KEY:METHOD=AES-128\n'+data, data.replace(b"x.ts",b"http://localhost/x")):
             with self.assertRaises(MediaError):
                 await web.vod(web.Web(client),URL(BASE),bad)

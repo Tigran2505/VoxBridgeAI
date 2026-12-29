@@ -7,12 +7,13 @@ import re
 import aiohttp
 
 from dubbing import DubbingError, fetch, identifier, read_status
-from media import MAX_BYTES, MAX_SECONDS, MediaError, ffmpeg, source_args
+from media import MAX_BYTES, MediaError, ffmpeg, source_args
 
 ENDPOINT = "https://api.elevenlabs.io/v1/lipsync"
 MODEL = "eleven_lipsync_v1"
 RATE = Decimal("3.30")  # USD/minute, up to 1080p. Check https://elevenlabs.io/pricing/api
 SAMPLE = 5
+MAX_SECONDS = 60  # Lip sync has a separate limit from dubbing.
 FIT = ("scale=w='min(iw,if(gt(iw,ih),1920,1080))':h='min(ih,if(gt(iw,ih),1080,1920))'"
        ":force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1")
 ACCESS = ("ElevenLabs-ում բացիր API keys → VoxBridgeAI → Edit → Lipsync → Write → Save Changes։ "

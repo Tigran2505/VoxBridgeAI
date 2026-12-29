@@ -7,7 +7,8 @@ from pathlib import Path
 import imageio_ffmpeg
 
 MAX_BYTES = 19_000_000
-MAX_SECONDS = 60
+SHORT_SECONDS = 60
+MAX_SECONDS = 120
 LANGS = {
     "ru": ("🇷🇺 Русский", "rus"), "hy": ("🇦🇲 Հայերեն", "hye"),
     "en": ("🇬🇧 English", "eng"), "it": ("🇮🇹 Italiano", "ita"),
@@ -53,9 +54,9 @@ def extract(src: Path) -> tuple[Path, float]:
         h, m, s = map(float, duration.groups())
         duration_seconds = 3600*h + 60*m + s
         if duration_seconds > MAX_SECONDS:
-            raise MediaError("Տեսանյութը 60 վայրկյանից երկար է։")
+            raise MediaError(f"Տեսանյութը {MAX_SECONDS} վայրկյանից երկար է։")
     # A decoded AAC frame can include padding beyond the end of an MP4. Remove
-    # only that tail from the WAV so a 60.00 s clip still fits the duration cap.
+    # only that tail from the WAV so an exact-length clip still fits the duration cap.
     trimmed = None
     with wave.open(str(wav), "rb") as data:
         rate = data.getframerate()
@@ -65,7 +66,7 @@ def extract(src: Path) -> tuple[Path, float]:
             params, trimmed = data.getparams(), data.readframes(frames)
             seconds = frames / rate
     if not 0.5 <= seconds <= MAX_SECONDS:
-        raise MediaError("Ուղարկիր 0.5–60 վայրկյան տևողությամբ ֆայլ։")
+        raise MediaError(f"Ուղարկիր 0.5–{MAX_SECONDS} վայրկյան տևողությամբ ֆայլ։")
     if trimmed is not None:
         with wave.open(str(wav), "wb") as target:
             target.setparams(params)

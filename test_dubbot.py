@@ -1,4 +1,5 @@
 import hashlib
+import os
 import subprocess
 import tempfile
 import time
@@ -8,16 +9,41 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import imageio_ffmpeg
+import bot as app
 from aiogram import Bot, Dispatcher
-from aiogram.types import Update
+from aiogram.methods import SendAudio, SendDocument, SendVideo
+from aiogram.types import Message, Update
 import setup_bot
 
-from bot import Job, Queue, Settings, parse_file, process, handlers
+from bot import Job, Queue, Settings, parse_file, process, handlers, upload_result
 from dubbing import DubbingError, ENDPOINT, quote, reserve, submit
 from media import MAX_BYTES, MediaError, extract, ffmpeg, render
 
 
 class Tests(unittest.TestCase):
+    def test_server_config_and_timeout_bounds(self):
+        env = dict(TELEGRAM_TOKEN="123:dummy", OWNER_ID="7", PAID_ENABLED="1", DAILY_LIMIT="2",
+                   GEMINI_API_KEY="fake-google-test", FISH_API_KEY="fake-fish-test",
+                   FISH_MODEL="s3-pro-free", TELEGRAM_UPLOAD_TIMEOUT="2000",
+                   TELEGRAM_LONG_UPLOAD_TIMEOUT="4000")
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, env, clear=True), \
+                patch.object(app, "ROOT", Path(folder)), patch.object(app.eco_config, "FILE", Path(folder)/"eco"), \
+                patch.object(app.eco_model, "installed", return_value=True):
+            token, cfg = app.load_settings()
+            self.assertEqual(token, "123:dummy")
+            self.assertTrue(cfg.allowed(7))
+            self.assertFalse(cfg.allowed(8))
+            self.assertFalse(cfg.can_pay(7))
+            self.assertEqual(cfg.limit, 2)
+            self.assertEqual((app.upload_timeout(60), app.upload_timeout(61)), (2000, 4000))
+            os.environ["TELEGRAM_LONG_UPLOAD_TIMEOUT"] = "0"
+            with self.assertRaises(ValueError):
+                app.load_settings()
+            os.environ["TELEGRAM_LONG_UPLOAD_TIMEOUT"] = "4000"
+            os.environ["OWNER_ID"] = ""
+            with self.assertRaises(SystemExit):
+                app.load_settings()
+
     def test_settings(self):
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(setup_bot, "ENV", Path(folder) / ".env"), \
@@ -54,10 +80,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(str(quote(10, "v1")), "0.09")
 
     def test_input_limits(self):
-        v = SimpleNamespace(mime_type="video/mp4", duration=61, file_size=120, file_id="123")
+        v = SimpleNamespace(mime_type="video/mp4", duration=121, file_size=120, file_id="123")
         msg = SimpleNamespace(from_user=SimpleNamespace(id=1), video=v)
         with self.assertRaises(MediaError):
             parse_file(msg)
+        v.duration = 120
+        self.assertEqual(parse_file(msg).seconds, 120)
         v.duration, v.file_size = 10, MAX_BYTES + 1
         with self.assertRaises(MediaError):
             parse_file(msg)
@@ -100,7 +128,7 @@ class Tests(unittest.TestCase):
     def test_hides_long_audio(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "long.mp3"
-            ffmpeg("-f", "lavfi", "-i", "sine=duration=62", "-b:a", "48k", src)
+            ffmpeg("-f", "lavfi", "-i", "sine=duration=122", "-b:a", "48k", src)
             with self.assertRaises(MediaError):
                 extract(src)
 
@@ -141,6 +169,56 @@ class FakeApi:
 
 
 class Flow(unittest.IsolatedAsyncioTestCase):
+    async def test_document_duration_choice_is_one_time(self):
+        user = {"id": 7, "is_bot": False, "first_name": "Test"}
+        msg = {"message_id": 11, "date": 1730000000, "chat": {"id": 7, "type": "private"},
+               "from": user, "document": {"file_id": "d", "file_unique_id": "du",
+                                           "mime_type": "video/mp4", "file_size": 1234}}
+        for choice, seconds in (("short", 60), ("long", 120)):
+            dp = Dispatcher()
+            dp.include_router(handlers(Settings()))
+            async with Bot("123:fake") as api:
+                with patch.object(api.session, "make_request", new_callable=AsyncMock) as network:
+                    def button(op):
+                        rows = network.await_args.args[1].reply_markup.inline_keyboard
+                        return next(b.callback_data for row in rows for b in row if b.callback_data.endswith(":" + op))
+
+                    async def click(data):
+                        cb = {"id": "1", "from": user, "message": msg, "chat_instance": "c", "data": data}
+                        await dp.feed_update(api, Update(update_id=2, callback_query=cb))
+
+                    await dp.feed_update(api, Update(update_id=1, message=msg))
+                    duration_button = button(choice)
+                    await click(duration_button)
+                    lang_button = button("ru")
+                    self.assertNotEqual(lang_button.split(":")[0], duration_button.split(":")[0])
+                    await click(duration_button)
+                    self.assertTrue(network.await_args.args[1].show_alert)
+                    await click(lang_button)
+                    self.assertIn(f"{seconds} վրկ", network.await_args.args[1].text)
+
+    async def test_media_upload_transport_timeout(self):
+        async with Bot("123:fake") as bot:
+            msg = Message.model_validate({"message_id": 1, "date": 1730000000,
+                                          "chat": {"id": 7, "type": "private"}}).as_(bot)
+            with patch.object(bot.session, "make_request", new_callable=AsyncMock) as network:
+                for filename, preview, method, seconds, timeout in (
+                        ("dub.mp4", False, SendDocument, 60, 1800),
+                        ("long.mp4", False, SendDocument, 60.01, 3600),
+                        ("dub.mp3", False, SendAudio, 90, 3600),
+                        ("comparison.mp4", True, SendVideo, 5, 1800)):
+                    with self.subTest(filename=filename):
+                        await upload_result(bot, msg, Path(filename), "test", seconds=seconds, preview=preview)
+                        request = network.await_args.args[1]
+                        self.assertIsInstance(request, method)
+                        self.assertEqual((request.chat_id, request.caption), (7, "test"))
+                        self.assertEqual(network.await_args.kwargs["timeout"], timeout)
+                        self.assertNotIn("request_timeout", request.model_extra or {})
+                        if preview:
+                            self.assertTrue(request.supports_streaming)
+                await msg.edit_text("done")
+                self.assertIsNone(network.await_args.kwargs["timeout"])
+
     async def test_real_telegram_dispatch_without_network(self):
         for paid in (False, True):
             dp = Dispatcher()

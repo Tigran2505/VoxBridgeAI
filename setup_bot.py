@@ -3,8 +3,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tkinter as tk
-from tkinter import messagebox, ttk
 import webbrowser
 
 from dotenv import dotenv_values
@@ -30,6 +28,9 @@ def save(token, owner, key, enabled, limit):
 
 
 def main():
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
     config = dotenv_values(ENV, interpolate=False)
     root = tk.Tk()
     root.title("DubBot  ·  Կարգավորումներ")

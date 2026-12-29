@@ -30,8 +30,9 @@ class Keys:
 
 def load():
     values = dotenv_values(FILE, interpolate=False) if FILE.is_file() else {}
-    return Keys(values.get("GEMINI_API_KEY") or "", values.get("FISH_API_KEY") or "",
-                values.get("FISH_MODEL") or FREE)
+    values.update(os.environ)
+    return Keys((values.get("GEMINI_API_KEY") or "").strip(), (values.get("FISH_API_KEY") or "").strip(),
+                (values.get("FISH_MODEL") or FREE).strip())
 
 
 def save(keys):
