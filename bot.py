@@ -406,7 +406,7 @@ def handlers(cfg, queue=None):
 
     @router.message(Command("start", "help"))
     async def start(message: Message):
-        extra = "/economy · /limit · /sales" if cfg.allowed(message.from_user.id) else "Միայն գնի հաշվարկ · /id"
+        extra = "/economy · /limit · /sales · /balance" if cfg.allowed(message.from_user.id) else "Միայն գնի հաշվարկ · /id"
         if cfg.can_pay(message.from_user.id):
             extra += " · /sync"
         await message.answer(f"🎧 VoxBridge AI\n{RULES}\n{extra}")

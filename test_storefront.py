@@ -238,6 +238,188 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Առաքված",api.session.make_request.await_args.args[1].text)
 
 
+class Merchant(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.shop = orders.Shop(owner_control=True)
+        self.cfg = bot.Settings(9,enabled=True)
+        self.store = self.instance()
+        self.dp = Dispatcher()
+        self.dp.include_router(self.store.router())
+        self.api = Bot("123:fake")
+        self.addAsyncCleanup(self.api.session.close)
+        self.network = AsyncMock(return_value=True)
+        self.api.session.make_request = self.network
+        self.api.me = AsyncMock(return_value=SimpleNamespace(id=123, username="ExampleBot"))
+        self.api.get_my_star_balance = AsyncMock(return_value=SimpleNamespace(amount=1300,nanostar_amount=500000000))
+        trial = eco_config.Keys(KEYS.gemini,KEYS.fish)
+        for mock in (patch("eco_config.load",return_value=trial),patch("eco_model.MODEL",Path(__file__)),
+                     patch("eco_model.installed",return_value=True),
+                     patch("shutil.disk_usage",return_value=SimpleNamespace(free=10**11))):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def instance(self):
+        return Store(self.root,self.shop,self.cfg,None,bot.Queue())
+
+    def message(self,uid,text):
+        return {"message_id":1,"date":1730000000,"chat":{"id":uid,"type":"private"},
+                "from":{"id":uid,"is_bot":False,"first_name":"Test"},"text":text}
+
+    async def send(self,text,uid=9):
+        await self.dp.feed_update(self.api,Update(update_id=1,message=self.message(uid,text)))
+        return self.network.await_args.args[1]
+
+    async def click(self,button,uid=9):
+        msg=self.message(9,"sales")
+        user=self.message(uid,"")["from"]
+        await self.dp.feed_update(self.api,Update(update_id=2,callback_query={
+            "id":"test","from":user,"message":msg,"chat_instance":"a","data":button.callback_data}))
+        return self.network.await_args.args[1]
+
+    async def review(self):
+        dashboard = await self.send("/sales")
+        open_button = dashboard.reply_markup.inline_keyboard[0][0]
+        review = await self.click(open_button)
+        self.assertIn("231",review.text)
+        self.assertIn("Fish S3 Pro",review.text)
+        return review.reply_markup.inline_keyboard[0][0]
+
+    async def test_only_owner_can_enable_for_this_bot_and_pause(self):
+        self.assertFalse(self.store.available())
+        confirm = await self.review()
+        self.assertFalse(self.store.selling)
+        await self.click(confirm,uid=7)
+        self.assertFalse(self.store.selling)
+        self.api.get_my_star_balance.assert_not_awaited()
+        await self.click(confirm)
+        self.assertTrue(self.store.available())
+        self.assertTrue(self.instance().available())
+        self.assertEqual(self.store.keys(False).model,eco_config.PAID)
+        self.assertEqual(self.store.keys(True).model,eco_config.FREE)
+        self.assertFalse(self.store.book.sales_open(8,self.shop))
+        self.assertFalse(self.store.book.sales_open(9,orders.Shop(owner_control=True,hourly_cost=Decimal("2"))))
+        self.assertFalse(self.store.book.sales_open(9,orders.Shop()))
+        dashboard = await self.send("/sales")
+        await self.click(dashboard.reply_markup.inline_keyboard[0][0])
+        self.assertFalse(self.instance().available())
+        await self.click(confirm)
+        self.assertFalse(self.store.available())
+        with self.assertRaises(ValueError):
+            self.store.book.set_sales(9,orders.Shop(),True)
+
+    async def test_stale_confirmation_and_telegram_failure(self):
+        confirm = await self.review()
+        await self.send("/sales")
+        await self.click(confirm)
+        self.assertFalse(self.store.selling)
+        self.api.get_my_star_balance.side_effect=TimeoutError()
+        await self.click(await self.review())
+        self.assertFalse(self.instance().available())
+
+    async def test_manual_sales_lock_and_reopening(self):
+        self.store.set_sales(True)
+        with patch("orders.dotenv_values",return_value={}), patch.dict("os.environ",clear=True):
+            self.assertEqual(orders.Shop.load(),self.shop)
+        with patch("orders.dotenv_values",return_value={"SALES_ENABLED":"0"}), patch.dict("os.environ",clear=True):
+            locked = orders.Shop.load()
+        self.assertFalse(self.store.book.sales_open(9,locked))
+        self.assertFalse(locked.owner_control)
+
+    async def test_paused_store_rejects_checkout_and_refunds_waiting_orders(self):
+        self.store.set_sales(True)
+        b = self.store.book
+        folder = self.store.folder(OID)
+        folder.mkdir()
+        (folder/"source.mp4").write_bytes(b"stub")
+        b.create(OID,7,".mp4",3_600_000,231,KEYS.model)
+        b.change(OID,7,"choose","quoted",language="ru")
+        b.change(OID,7,"quoted","invoice")
+        self.store.set_sales(False)
+        query=SimpleNamespace(invoice_payload=orders.REFERENCE+OID,from_user=SimpleNamespace(id=7),
+                              currency="XTR",total_amount=231,answer=AsyncMock())
+        await self.store.checkout(query)
+        self.assertFalse(query.answer.await_args.kwargs["ok"])
+        self.store.set_sales(True)
+        await self.store.checkout(query)
+        self.assertTrue(query.answer.await_args.kwargs["ok"])
+        self.assertEqual(b.capture(OID,7,"XTR",231,"charge"),"paid")
+        self.store.set_sales(False)
+        api=AsyncMock()
+        api.refund_star_payment.return_value=True
+        with patch.object(longform,"render_order") as render:
+            await self.store.process(b.next(),api)
+            render.assert_not_awaited()
+        api.refund_star_payment.assert_awaited_once()
+        self.assertEqual(b.get(OID)["state"],"refunded")
+
+    async def test_balance_is_private_and_not_withdrawable_estimate(self):
+        for cmd in ("/balance","/withdraw","/sales"):
+            reply = await self.send(cmd,7)
+            self.assertIsNone(reply.reply_markup)
+            self.assertNotIn("1300",reply.text)
+        self.api.get_my_star_balance.assert_not_awaited()
+        self.api.me.assert_not_awaited()
+        self.store.book.capture("",7,"XTR",55,"extra")
+        r = await self.send("/withdraw")
+        self.assertIn("1300.5",r.text)
+        self.assertIn("55",r.text)
+        self.assertIn("Fragment",r.text)
+        self.assertIn("21",r.text)
+        self.assertTrue(r.protect_content)
+        self.assertEqual(r.reply_markup.inline_keyboard[0][0].url,"https://t.me/ExampleBot?profile")
+        self.api.get_my_star_balance.side_effect=TimeoutError()
+        r = await self.send("/balance")
+        self.assertNotIn("1300",r.text)
+        self.assertIn("Balance",r.text)
+        self.assertEqual({call.args[1].__api_method__ for call in self.network.await_args_list},{"sendMessage"})
+
+    async def test_payment_support_private_replies_rate_limit_and_expiry(self):
+        await self.send("/paysupport",7)
+        self.assertEqual(self.network.await_count,1)
+        await self.send("/paysupport where is my file?",7)
+        request = self.network.await_args_list[-2].args[1]
+        self.assertEqual(request.chat_id,9)
+        self.assertTrue(request.protect_content)
+        self.assertIn("where is my file?",request.text)
+        code = request.text.split("/reply ")[1].split()[0]
+        self.assertEqual(self.instance().book.ticket_user(code),7)
+        await self.send("/paysupport repeat",7)
+        self.assertEqual(self.network.await_count,4)
+        await self.send(f"/reply {code} spoofed",8)
+        self.assertEqual(self.network.await_count,5)
+        await self.send(f"/reply {code} ready")
+        answer = self.network.await_args_list[-2].args[1]
+        self.assertEqual(answer.chat_id,7)
+        self.assertIn("ready",answer.text)
+        with patch("orders.time.time",return_value=10**10):
+            self.assertIsNone(self.store.book.ticket_user(code))
+            self.store.cleanup()
+        self.assertIsNone(self.store.book.ticket_user(code))
+
+    async def test_persisted_paid_order_never_upgrades_owner(self):
+        self.store.set_sales(True)
+        self.store = self.instance()
+        b = self.store.book
+        folder = self.store.folder(OID)
+        folder.mkdir()
+        (folder/"source.mp4").write_bytes(b"stub")
+        b.create(OID,7,".mp4",3_600_000,231,KEYS.model)
+        b.change(OID,7,"choose","quoted",language="ru")
+        b.change(OID,7,"quoted","invoice")
+        self.assertTrue(self.store.ready(b.get(OID)))
+        self.assertTrue(b.checkout(OID,7,"XTR",231))
+        self.assertIsNone(b.next())
+        self.assertEqual(b.capture(OID,7,"XTR",231,"successful"),"paid")
+        with patch.object(longform,"render_order",return_value=[Path("result.mp4")]) as render:
+            await self.store.process(b.next(),AsyncMock())
+            self.assertEqual(render.await_args.args[3].model,eco_config.PAID)
+        self.assertEqual(b.get(OID)["state"],"done")
+        self.assertEqual(self.store.keys(True).model,eco_config.FREE)
+
+
 class LongMedia(unittest.IsolatedAsyncioTestCase):
     def test_3h_exact_segments(self):
         parts = list(longform.spans(10_800_000,300_000))

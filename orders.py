@@ -22,11 +22,12 @@ class Shop:
     support: str = ""
     hourly_cost: Decimal = Decimal("1.50")
     reward: Decimal = Decimal("0.013")
+    owner_control: bool = False
 
     def __post_init__(self):
         if not all(x.is_finite() and Decimal("0.0001") <= x <= 100 for x in (self.hourly_cost, self.reward)):
             raise ValueError("Invalid shop prices")
-        if self.enabled and not re.fullmatch("[A-Za-z][A-Za-z0-9_]{4,31}", self.support):
+        if (self.enabled or self.support) and not re.fullmatch("[A-Za-z][A-Za-z0-9_]{4,31}", self.support):
             raise ValueError("Set SUPPORT_USERNAME before enabling sales")
         if self.price(10_800_000) > 10000:
             raise ValueError("Price exceeds the store limit")
@@ -41,9 +42,11 @@ class Shop:
     def load(cls):
         env = dotenv_values(Path(__file__).with_name(".env.shop"), interpolate=False)
         env.update(os.environ)
+        # An explicit 0 remains a hard stop, even when this bot was previously opened in chat.
+        mode = env.get("SALES_ENABLED", "owner")
         return cls(env.get("SALES_ENABLED") == "1", (env.get("SUPPORT_USERNAME") or "").lstrip("@"),
                    Decimal(env.get("COST_PER_HOUR_USD") or "1.50"),
-                   Decimal(env.get("REWARD_USD_PER_STAR") or "0.013"))
+                   Decimal(env.get("REWARD_USD_PER_STAR") or "0.013"), mode == "owner")
 
 
 class Book:
@@ -60,6 +63,43 @@ class Book:
                 state TEXT NOT NULL, created INTEGER NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS queue ON orders(state, created)")
             db.execute("CREATE INDEX IF NOT EXISTS customer ON orders(uid, created)")
+            db.execute("""CREATE TABLE IF NOT EXISTS storefront(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner INTEGER NOT NULL,
+                cost TEXT NOT NULL, reward TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS tickets(
+                code TEXT PRIMARY KEY, uid INTEGER NOT NULL, created INTEGER NOT NULL)""")
+
+    def sales_open(self, owner, shop):
+        if not shop.owner_control:
+            return shop.enabled
+        with self.transaction() as db:
+            row = db.execute("SELECT * FROM storefront WHERE singleton=1").fetchone()
+            return bool(row and owner > 0 and row["owner"] == owner and
+                        row["cost"] == str(shop.hourly_cost) and row["reward"] == str(shop.reward))
+
+    def set_sales(self, owner, shop, enabled):
+        if not shop.owner_control or owner <= 0:
+            raise ValueError("Sales managed by server")
+        with self.transaction() as db:
+            db.execute("DELETE FROM storefront WHERE singleton=1")
+            if enabled:
+                db.execute("INSERT INTO storefront VALUES (1,?,?,?)",
+                           (owner, str(shop.hourly_cost), str(shop.reward)))
+
+    def new_ticket(self, code, uid):
+        # Only the reply route is stored. Never copy support messages into the ledger.
+        now = int(time.time())
+        with self.transaction() as db:
+            if db.execute("SELECT 1 FROM tickets WHERE uid=? AND created>?", (uid, now-120)).fetchone():
+                return False
+            db.execute("INSERT INTO tickets VALUES (?,?,?)", (code, uid, now))
+            return True
+
+    def ticket_user(self, code):
+        with self.transaction() as db:
+            row = db.execute("SELECT uid FROM tickets WHERE code=? AND created>?",
+                             (code, int(time.time()) - 7*86400)).fetchone()
+            return row["uid"] if row else None
 
     @contextmanager
     def transaction(self):
@@ -152,6 +192,7 @@ class Book:
 
     def expire(self):
         with self.transaction() as db:
+            db.execute("DELETE FROM tickets WHERE created<=?", (int(time.time()) - 7*86400,))
             rows = db.execute("""SELECT id FROM orders WHERE state IN
                 ('choose','quoted','invoice','checkout') AND expires<=?""", (int(time.time()),)).fetchall()
             db.executemany("UPDATE orders SET state='expired' WHERE id=?", rows)

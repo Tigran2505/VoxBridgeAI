@@ -6,6 +6,7 @@ import math
 import secrets
 import shutil
 import time
+from dataclasses import replace
 
 from aiogram import Bot, F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
@@ -18,6 +19,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, Inl
 import eco_config
 import eco_model
 import longform
+import merchant
 import video_links
 from dubbing import DubbingError, reserve
 from media import LANGS, MAX_BYTES, MAX_SECONDS, MediaError
@@ -60,16 +62,29 @@ class Store:
         self.root, self.shop, self.cfg = root, shop, cfg
         self.usage, self.queue = usage, queue
         self.book = Book(root / "orders.sqlite3")
+        self.selling = self.book.sales_open(cfg.owner, shop)
         self.loading = False
         self.cooldown = {}
         self.recorded = {}
         self.wake = asyncio.Event()
         self.refund_lock = asyncio.Lock()
 
-    def available(self, owner=False):
+    def keys(self, owner):
         keys = eco_config.load()
+        # The owner can keep testing with their trial model. Only released, paid
+        # orders use the production selection from the sales confirmation.
+        if not owner and self.shop.owner_control and self.selling and keys.ready:
+            return replace(keys, model=eco_config.PAID)
+        return keys
+
+    def available(self, owner=False):
+        keys = self.keys(owner)
         return (self.cfg.allowed(self.cfg.owner) and keys.ready and eco_model.MODEL.is_file()
-                and (owner or (self.shop.enabled and keys.model == eco_config.PAID)))
+                and (owner or (self.selling and keys.model == eco_config.PAID)))
+
+    def set_sales(self, enabled):
+        self.book.set_sales(self.cfg.owner, self.shop, enabled)
+        self.selling = enabled
 
     def folder(self, oid):
         if not ORDER_ID.fullmatch(oid):
@@ -86,7 +101,7 @@ class Store:
 
     def ready(self, row):
         return (row and row["lang"] in LANGS and row["ext"] in longform.TYPES.values()
-                and row["model"] == eco_config.load().model
+                and row["model"] == self.keys(row["stars"] == 0).model
                 and (self.folder(row["id"]) / ("source"+row["ext"])).is_file()
                 and self.available(row["stars"] == 0 and row["uid"] == self.cfg.owner))
 
@@ -141,7 +156,9 @@ class Store:
                 src = await longform.receive(bot, attachment or message, link, folder)
                 ms = await asyncio.to_thread(longform.probe, src)
             price = 0 if owner else self.shop.price(ms)
-            self.book.create(oid, uid, src.suffix, ms, price, eco_config.load().model)
+            if not self.available(owner):
+                raise MediaError(OFF)
+            self.book.create(oid, uid, src.suffix, ms, price, self.keys(owner).model)
             keep = True
             await status.edit_text(f"{duration(ms)} · Ընտրիր լեզուն",
                                    reply_markup=menu(oid, [(v[0], k) for k,v in LANGS.items()], 2))
@@ -289,7 +306,7 @@ class Store:
         try:
             if not self.ready(row):
                 raise MediaError("Պատվերի ֆայլը կամ ծառայությունը հասանելի չէ։")
-            keys = eco_config.load()
+            keys = self.keys(row["stars"] == 0)
             if keys.model != row["model"]:
                 raise MediaError("Մոդելը փոխվել է։ Նորից հաստատիր գինը։")
             if row["stars"]:
@@ -385,25 +402,11 @@ class Store:
         async def terms(msg: Message):
             await msg.answer(TERMS)
 
-        @r.message(Command("support", "paysupport"))
-        async def support(msg: Message):
-            await msg.answer(f"Ուղարկիր պատվերի համարը @{self.shop.support}-ին։" if self.shop.support else OFF)
+        merchant.register(r, self)
 
         @r.message(Command("status"))
         async def status(msg: Message):
             await self.status(msg)
-
-        @r.message(Command("sales"))
-        async def sales(msg: Message):
-            if msg.from_user.id != self.cfg.owner:
-                await msg.answer("Քո պատվերը՝ /status")
-                return
-            totals = self.book.totals()
-            count, stars = totals.get("done", (0, 0))
-            pending, returns = totals.get("refund", (0, 0))
-            enabled = "բաց" if self.available() else "փակ"
-            await msg.answer(f"Վաճառք՝ {enabled}\nԱռաքված՝ {count} · {stars} ⭐\n"
-                             f"Սպասող վերադարձներ՝ {pending} · {returns} ⭐")
 
         @r.message(Command("price"))
         async def price(msg: Message):

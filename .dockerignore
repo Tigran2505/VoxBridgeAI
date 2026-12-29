@@ -12,6 +12,7 @@
 !video_links.py
 !web_video.py
 !orders.py
+!merchant.py
 !storefront.py
 !longform.py
 !setup_bot.py
