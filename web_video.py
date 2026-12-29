@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+from threading import Event
 
 import aiohttp
 from yarl import URL
@@ -21,6 +22,7 @@ CHALLENGE = "Կայքը պահանջում է Cloudflare-ի ստուգում։ �
 PROTECTED = "Պաշտպանված տեսանյութերը և ուղիղ եթերները հասանելի չեն։"
 TIMEOUT = "Կայքը ժամանակին չպատասխանեց։"
 PAGE_LIMIT = 2_500_000
+EXTRACTOR_TIMEOUT = 90  # Includes cold imports on slow disks, inside import_page's 130 s cap.
 USER_AGENT = "Mozilla/5.0 (compatible; VoxBridgeAI/1.0)"
 
 
@@ -172,16 +174,35 @@ class Web:
 
 
 async def site_formats(web, url):
-    """Run yt-dlp for site-specific metadata, through the same bounded HTTP client."""
+    """Keep cold yt-dlp initialization off Telegram's event loop."""
+    stopped = Event()
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(EXTRACTOR_TIMEOUT):
+            return await asyncio.to_thread(_lookup_formats, web, url, loop, stopped)
+    except TimeoutError as exc:
+        raise MediaError(TIMEOUT) from exc
+    except MediaError:
+        raise
+    except Exception as exc:
+        raise MediaError(NO_CLIP) from exc
+    finally:
+        stopped.set()
+
+
+def _lookup_formats(web, url, loop, stopped):
+    """Run the extractor in a worker. Only Web.get may access a remote page."""
     from yt_dlp import YoutubeDL
     from yt_dlp.networking import Request, Response
     from yt_dlp.networking.exceptions import HTTPError, RequestError
-    loop = asyncio.get_running_loop()
-    stopped = False
+    if stopped.is_set():
+        raise MediaError(TIMEOUT)
+    timed_out = False
 
     class Reader(YoutubeDL):
         def urlopen(self, req):
-            if stopped:
+            nonlocal timed_out
+            if stopped.is_set():
                 raise RequestError("Closed")
             if isinstance(req, str):
                 req = Request(req)
@@ -193,6 +214,7 @@ async def site_formats(web, url):
             try:
                 target, raw, status, hdr = job.result(timeout=15)
             except Exception as error:
+                timed_out |= isinstance(error, TimeoutError)
                 job.cancel()
                 raise RequestError("Public stream not available") from error
             result = Response(io.BytesIO(raw),str(target),hdr,status=status)
@@ -200,33 +222,28 @@ async def site_formats(web, url):
                 raise HTTPError(result)
             return result
 
-    def lookup():
-        options = dict(quiet=True, no_warnings=True, noprogress=True, noplaylist=True,
-                       playlistend=1, extract_flat=False, cachedir=False, geo_bypass=False,
-                       proxy="", enable_file_urls=False, skip_download=True, js_runtimes={},
-                       remote_components=[], retries=0, extractor_retries=0, socket_timeout=12,
-                       logger=Silent())
-        with Reader(options) as reader:
-            info = reader.extract_info(str(url), download=False)
-        if not info or info.get("_type") in ("playlist","multi_video") or info.get("is_live"):
-            raise MediaError(NO_CLIP)
-        if float(info.get("duration") or 0) > MAX_SECONDS:
-            raise MediaError(LENGTH)
-        return info.get("formats") or [info]
-
     class Silent:
         def debug(self,*args,**kwargs):
             pass
         info = warning = error = debug
 
+    options = dict(quiet=True, no_warnings=True, noprogress=True, noplaylist=True,
+                   playlistend=1, extract_flat=False, cachedir=False, geo_bypass=False,
+                   proxy="", enable_file_urls=False, skip_download=True, js_runtimes={},
+                   remote_components=[], retries=0, extractor_retries=0, socket_timeout=12,
+                   logger=Silent())
     try:
-        return await asyncio.wait_for(asyncio.to_thread(lookup),timeout=38)
-    except MediaError:
+        with Reader(options) as reader:
+            info = reader.extract_info(str(url), download=False)
+    except Exception as exc:
+        if timed_out:
+            raise MediaError(TIMEOUT) from exc
         raise
-    except Exception as error:
-        raise MediaError(NO_CLIP) from error
-    finally:
-        stopped = True
+    if not info or info.get("_type") in ("playlist","multi_video") or info.get("is_live"):
+        raise MediaError(NO_CLIP)
+    if float(info.get("duration") or 0) > MAX_SECONDS:
+        raise MediaError(LENGTH)
+    return info.get("formats") or [info]
 
 
 def choices(formats):

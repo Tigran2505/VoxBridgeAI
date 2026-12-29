@@ -149,6 +149,29 @@ class WebFlow(IsolatedAsyncioTestCase):
             self.assertEqual(local.call_args.args[0],SAMPLE)
             self.assertEqual(len(client.calls),3)
 
+    async def test_extractor_timeout_stops_worker_without_retry(self):
+        started = asyncio.Event()
+        state = []
+
+        def slow_lookup(web_client, url, loop, stopped):
+            state.append(stopped)
+            loop.call_soon_threadsafe(started.set)
+            stopped.wait(3)
+            return []
+
+        with patch.object(web, "_lookup_formats", side_effect=slow_lookup) as lookup:
+            task = asyncio.create_task(web.site_formats(web.Web(Client({})), URL(BASE)))
+            await asyncio.wait_for(started.wait(), 3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            lookup.assert_called_once()
+            self.assertTrue(state[0].is_set())
+        with patch.object(web, "_lookup_formats", side_effect=TimeoutError):
+            with self.assertRaises(MediaError) as caught:
+                await web.site_formats(web.Web(Client({})), URL(BASE))
+            self.assertEqual(str(caught.exception), web.TIMEOUT)
+
     async def test_page_extractor(self):
         # The real yt-dlp generic extractor runs here with only in-memory responses.
         routes = {BASE:b'<!DOCTYPE html><html><head><title>test page</title></head>'

@@ -56,6 +56,25 @@ class FakeReply:
 
 
 class API(unittest.IsolatedAsyncioTestCase):
+    async def test_22_second_clip_repairs_gemini_boundaries_without_retry(self):
+        rows = [dict(ROWS[1], start_ms="18400", end_ms=22230),
+                dict(ROWS[0], start_ms=4080.0, end_ms=9200),
+                dict(ROWS[0], start_ms=400, end_ms=4100, translation="Начало.")]
+        response = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(rows)}]}}]}
+        with patch("aiohttp.ClientSession.post", return_value=FakeReply(json.dumps(response).encode())) as post:
+            async with ec.client() as client:
+                lines = await ec.analyze(client, KEYS.gemini, b"wav", "ru", 22000)
+        post.assert_called_once()
+        cfg = post.call_args.kwargs["json"]["generationConfig"]
+        props = cfg["responseSchema"]["items"]["properties"]
+        self.assertEqual(props["end_ms"]["maximum"], 22000)
+        self.assertEqual(props["speaker"]["minimum"], 1)
+        self.assertEqual([(x.start, x.end) for x in lines],
+                         [(400, 4090), (4090, 9200), (18400, 22000)])
+        self.assertEqual([x.translation for x in lines], ["Начало.", ROWS[0]["translation"], ROWS[1]["translation"]])
+        self.assertEqual(set(ec.references(lines, signal(22))), {1, 2})
+
     async def test_api_contract_and_roles(self):
         p = plan()
         self.assertEqual(p.cost, 0)
@@ -121,6 +140,29 @@ class API(unittest.IsolatedAsyncioTestCase):
 
 
 class Guardrails(unittest.TestCase):
+    def test_short_turns_only_borrow_available_silence(self):
+        rows = [dict(ROWS[0], start_ms=500, end_ms=640),
+                dict(ROWS[1], start_ms=700, end_ms=3100),
+                dict(ROWS[0], start_ms=4800, end_ms=5000)]
+        lines = ec.parse_lines(rows, 5000)
+        self.assertEqual([(x.start, x.end) for x in lines], [(450, 700), (700, 3100), (4750, 5000)])
+        with self.assertRaises(MediaError):
+            ec.parse_lines([dict(rows[0], start_ms=0, end_ms=120), dict(rows[1], start_ms=121)], 5000)
+
+    def test_invalid_gemini_clocks_do_not_turn_into_paid_work(self):
+        for edit in (dict(start_ms=True), dict(end_ms=float("nan")), dict(start_ms="0:11"),
+                     dict(start_ms=2450, end_ms=2100), dict(end_ms=22), dict(end_ms=5501),
+                     dict(start_ms=0, end_ms=0), dict(start_ms=5000, end_ms=5300)):
+            with self.subTest(edit=edit), self.assertRaises(MediaError) as caught:
+                ec.parse_lines([dict(ROWS[0], **edit)], 5000)
+            self.assertIn("տող 1", str(caught.exception))
+            self.assertNotIn(ROWS[0]["original"], str(caught.exception))
+        with self.assertRaisesRegex(MediaError, "տող 2"):
+            ec.parse_lines([ROWS[0], dict(ROWS[1], speaker=1, start_ms=1600)], 5000)
+        # True simultaneous speech across different speakers must be preserved.
+        cross = ec.parse_lines([ROWS[0], dict(ROWS[1], start_ms=2020)], 5000)
+        self.assertEqual((cross[0].end, cross[1].start), (2100, 2020))
+
     def test_scoped_one_time_trial(self):
         with TemporaryDirectory() as folder:
             db = Path(folder) / "usage.db"
@@ -169,6 +211,29 @@ class Guardrails(unittest.TestCase):
 
 
 class Telegram(unittest.IsolatedAsyncioTestCase):
+    async def test_rejected_timeline_stops_before_fish_even_in_free_mode(self):
+        job = bot.Job(7, "file", ".mp4", 22, 0, lang="ru", model="econ",
+                      settings_version=KEYS.version())
+        msg = AsyncMock()
+        rows = [dict(ROWS[0], end_ms=90000)]
+        response = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(rows)}]}}]}
+        with patch.object(eco_config, "load", return_value=KEYS), \
+             patch.object(bot, "materialize"), patch.object(bot, "reserve") as reserve, \
+             patch.object(bot, "extract", return_value=(Path("sample.wav"), 22)), \
+             patch.object(ec, "separate", return_value=(signal(22), None)), \
+             patch("aiohttp.ClientSession.post", return_value=FakeReply(json.dumps(response).encode())) as post, \
+             patch.object(ec, "generate") as render:
+            await bot.economy_flow(None, msg, job, "analyze", bot.Settings(7, enabled=True), bot.Queue())
+        reserve.assert_called_once()
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], ec.GEMINI)
+        render.assert_not_called()
+        notice = msg.edit_text.await_args.args[0]
+        self.assertIn("Gemini · տող 1", notice)
+        self.assertIn("Fish-ին խոսք չի ուղարկվել", notice)
+        self.assertNotIn(ROWS[0]["translation"], notice)
+
     async def test_delivery_timeout_does_not_report_fish_failure_or_retry(self):
         selected = bot.Job(7, "file", ".mp4", 5, 0, lang="ru", model="econ",
                            settings_version=KEYS.version(), plan=plan())
