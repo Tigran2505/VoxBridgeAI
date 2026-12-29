@@ -131,9 +131,15 @@ def normalize_timeline(rows, duration_ms):
     return tuple(sorted((line for _, line in rows), key=lambda line: line.start))
 
 
+class NoSpeech(MediaError):
+    """An explicitly empty turn list is valid in part of a longer recording."""
+
+
 def parse_lines(data, duration_ms):
-    if not isinstance(data, list) or not data:
-        raise MediaError("Հստակ խոսք չգտա։ Ընտրիր խոսակցությամբ տեսանյութ։")
+    if not isinstance(data, list):
+        raise MediaError("Gemini-ի պատասխանի ձևաչափը սխալ է։")
+    if not data:
+        raise NoSpeech("Հստակ խոսք չգտա։ Ընտրիր խոսակցությամբ տեսանյութ։")
     if len(data) > MAX_LINES:
         raise MediaError("Չափից շատ երկխոսություն կա։ Ուղարկիր ավելի կարճ հատված։")
     rows = []
@@ -220,9 +226,11 @@ async def analyze(client, key, audio, language, duration_ms):
 
 
 def fish_body(plan, line):
-    return msgpack.packb({"text": line.spoken, "format": "wav", "sample_rate": RATE,
-                          "references": [plan.references[line.speaker]], "normalize": False},
-                         use_bin_type=True)
+    payload = {"text": line.spoken, "format": "wav", "sample_rate": RATE, "normalize": False}
+    reference = plan.references[line.speaker]
+    if reference is not None:
+        payload["references"] = [reference]
+    return msgpack.packb(payload, use_bin_type=True)
 
 
 async def say(client, keys, plan, line):
@@ -243,7 +251,7 @@ def mono_wav(samples):
     return f.getvalue()
 
 
-def references(lines, speech):
+def references(lines, speech, *, allow_narrator=False):
     """Exclude overlapping turns so the reference belongs to just one speaker."""
     voices = {}
     for speaker in sorted({line.speaker for line in lines}):
@@ -263,6 +271,10 @@ def references(lines, speech):
             if n >= 10 * RATE:
                 break
         if n < 2 * RATE:
+            if allow_narrator:
+                # Never substitute another speaker's sample or clone overlapping speech.
+                voices[speaker] = None
+                continue
             raise MediaError(NO_SAMPLE)
         mono = np.concatenate(samples)
         mono *= min(8, .90 / max(.001, float(np.max(np.abs(mono)))))
@@ -287,19 +299,19 @@ def client():
                                  trust_env=False, cookie_jar=aiohttp.DummyCookieJar())
 
 
-async def plan_audio(wav, language, keys, before_request):
+async def plan_audio(wav, language, keys, before_request, *, allow_narrator=False):
     speech, bed = await asyncio.to_thread(separate, wav)
     if np.mean(speech**2) < .000001:
-        raise MediaError("Խոսքը չափազանց թույլ է։ Փորձիր ավելի հստակ ձայնով հատված։")
+        raise NoSpeech("Խոսքը չափազանց թույլ է։ Փորձիր ավելի հստակ ձայնով հատված։")
     audio = mono_wav(speech.mean(axis=1))
     async with client() as session:
         await before_request()
         lines = await analyze(session, keys.gemini, audio, language, round(len(speech)*1000/RATE))
-    refs = references(lines, speech)
+    refs = references(lines, speech, allow_narrator=allow_narrator)
     return Plan(lines, language, refs, bed, keys.model, keys.version())
 
 
-def fit(raw, folder, index, samples):
+def fit(raw, folder, index, samples, spare=0):
     """Trim quiet edges, change tempo without changing pitch, then fade edges."""
     source = folder / f"voice-{index}.wav"
     decoded = folder / f"decoded-{index}.wav"
@@ -311,6 +323,8 @@ def fit(raw, folder, index, samples):
     if not len(active):
         raise MediaError("Ձայնային տողը դատարկ էր։")
     voice = voice[max(0, active[0]-500):active[-1]+1200]
+    # Use a little unoccupied time before accelerating a short translation.
+    samples += min(spare, max(0, len(voice) - samples))
     factor = len(voice)/samples
     if factor > 1.85:
         raise MediaError("Թարգմանությունն այս հատվածի համար չափազանց երկար է։")
@@ -347,17 +361,22 @@ def duck_background(plan):
     return plan.bed * gain[:, None]
 
 
-def finish_mix(src, plan, tracks):
+def mix_voice(src, plan, tracks):
     mix = duck_background(plan) + tracks
     mix *= .94 / max(.94, float(np.max(np.abs(mix))))
     output = src.with_name("mix.wav")
     save_pcm(output, mix)
+    return output
+
+
+def finish_mix(src, plan, tracks):
+    output = mix_voice(src, plan, tracks)
     flac = src.with_name("mix.flac")
     ffmpeg("-i", output, "-c:a", "flac", flac)
     return render(src, flac, plan.language)
 
 
-async def generate(src, plan, keys):
+async def generate(src, plan, keys, *, pcm_only=False):
     if not keys.ready or keys.version() != plan.version or keys.model != plan.model:
         raise MediaError("Կարգավորումները փոխվել են։ Նորից ստուգիր գինը։")
     tracks = np.zeros_like(plan.bed)
@@ -368,7 +387,11 @@ async def generate(src, plan, keys):
                 raw = await say(session, keys, plan, line)
                 start, end = line.bounds
                 end = min(end, len(tracks))
-                voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start)
+                next_start = plan.lines[i+1].bounds[0] if i+1 < len(plan.lines) else len(tracks)
+                spare = max(0, min(next_start-end, len(tracks)-end, RATE//2)) if pcm_only else 0
+                if spare and any(prev.bounds[1] > end for prev in plan.lines[:i]):
+                    spare = 0
+                voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start, spare)
                 tracks[start:start+len(voice)] += voice
                 print(f"Fish Audio: segment {i + 1}/{len(plan.lines)} ready")
-    return await asyncio.to_thread(finish_mix, src, plan, tracks)
+    return await asyncio.to_thread(mix_voice if pcm_only else finish_mix, src, plan, tracks)

@@ -2,115 +2,74 @@
 <html lang="hy">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DubBot · Առաջին փորձը</title>
+<title>VoxBridge · Գնի հաշվիչ և գործարկում</title>
 <style>
-*{box-sizing:border-box}body{background:#f7f7f2;color:#19273d;margin:0;font:16px/1.65 "Segoe UI",Sylfaen,sans-serif}
-main,header{width:min(1070px,92%);margin:auto}header{display:flex;justify-content:space-between;align-items:center;height:92px}
-.brand{display:flex;align-items:center;gap:12px;font:800 24px Arial;letter-spacing:-.7px}
-.brand svg{width:42px;height:42px}header small,small{color:#57637a;font-size:14px}h1{font-size:clamp(28px,4vw,45px);line-height:1.24;margin:12px 0}
-h2{font-size:22px;margin:0 0 14px;line-height:1.4}p{margin:8px 0}a{color:#2846ca;text-underline-offset:3px}code{font:600 .94em Consolas,monospace;color:#3145b9}
-.banner{display:flex;gap:25px;align-items:center;justify-content:space-between;background:#162744;border-radius:24px;padding:32px 36px;margin-bottom:22px;color:white}
-.banner p{color:#d3def6}.banner .flag{color:#b2f2d2;font-size:14px;font-weight:600;letter-spacing:.3px}.banner svg{width:24%;min-width:120px}
-section{border:1px solid #e0e4eb;padding:28px;border-radius:22px;background:white;min-width:0}
-.grid{display:grid;grid-template-columns:1.05fr 1fr;gap:20px;align-items:start}
-ol{list-style:none;counter-reset:step;padding:0;margin:0}li{padding-left:42px;position:relative;margin-bottom:23px;counter-increment:step}
-li:before{content:counter(step);position:absolute;top:2px;left:0;border-radius:50%;background:#edf0fd;color:#3047bd;width:29px;line-height:29px;text-align:center;font-weight:700}
-li b{display:block;margin-bottom:4px}li p{font-size:15px;color:#454e62}
-.note{background:#fff3df;color:#775014;border-radius:14px;padding:15px;font-size:14px}
-label{display:block;font-size:14px;color:#3d485d;font-weight:600}input,select,button{font:inherit;background:white;border:1px solid #c9d0dc;border-radius:10px;padding:7px 11px;width:100%;color:inherit;margin:6px 0 12px}
-button{font-size:14px;cursor:pointer;padding:6px 8px;width:auto;margin:4px 2px 10px 0}
-button:hover,button[aria-pressed=true]{background:#243fb5;color:white;border-color:#243fb5}
-.fields{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-.bill{border-radius:16px;background:#e7f6ef;padding:17px 19px;margin:8px 0 14px;color:#18483d}
-.bill small{color:inherit}.bill strong{font:700 36px/1.4 Arial;display:block;letter-spacing:-1px;font-variant-numeric:tabular-nums}
-.row{display:flex;align-items:center;gap:10px;justify-content:space-between;font-size:14px}
-.output{font:600 17px Arial;white-space:nowrap}hr{border:0;border-top:1px solid #badbcf;margin:12px 0}
-#limit{font-size:14px;display:block;color:#674914;margin:0 0 15px}
-details{font-size:15px;margin-top:18px}summary{cursor:pointer;color:#3448ab;font-weight:bold}
-footer{padding:22px 0 42px;font-size:14px;color:#53627c}footer a{display:inline-block;margin-right:12px}
-@media(max-width:850px){.grid{grid-template-columns:1fr}.banner svg,header small{display:none}.banner,section{padding:22px}header{height:74px}.fields{gap:8px}li{padding-left:36px}}
+*{box-sizing:border-box}body{margin:0;background:#101523;color:#f2f6ff;font:16px/1.6 "Segoe UI",sans-serif}
+main{margin:auto;padding:32px 20px 56px;max-width:1050px}header,.line,nav{display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+header{border-bottom:1px solid #364057;padding-bottom:18px}b,em,a,strong{color:#81e3cc}em{font-style:normal}
+.logo{letter-spacing:-1px;font-size:25px;font-weight:bold}.grid{display:grid;grid-template-columns:1fr 1fr;gap:22px;align-items:start}
+section{background:#1b2336;border:1px solid #343f58;border-radius:20px;padding:24px}h1{font-size:clamp(26px,4vw,41px);letter-spacing:-1px;line-height:1.3;margin:38px 0 12px}
+h2{font-size:20px;margin:0 0 18px}p,li,small,footer{color:#c2cce2}p{margin:0 0 18px}li+li{margin-top:12px}ol{padding-left:24px}input,button{color:inherit;background:#111a2a;border:1px solid #475672;border-radius:10px;padding:10px 14px;font:inherit}
+input{margin:6px 0;width:100%}button{cursor:pointer;flex:1}button:hover,button[aria-pressed=true]{background:#81e3cc;color:#101523}nav{gap:6px;margin-bottom:16px}
+.result{padding:16px 20px;background:#101828;border:1px solid #364861;border-radius:14px;margin:16px 0}
+strong{font-size:32px}code{font:14px Consolas,monospace;background:#121c30;padding:3px 5px;border-radius:4px;color:#b9d7ff;overflow-wrap:anywhere}
+summary{cursor:pointer;color:#b9d7ff;font-weight:600}details{margin-top:16px;border-top:1px solid #38445f;padding-top:14px}details p{margin:10px 0 0}
+footer{margin-top:22px;font-size:14px}footer a{margin-right:18px}@media(max-width:800px){.grid{grid-template-columns:1fr}section{padding:18px}button{min-width:42%}}
 </style>
-<header><div class="brand"><svg viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" fill="#263fbc" rx="14"/><path d="M10 22v5m7-12v17m7-23v30m7-21v13m7-10v6" stroke="#b6f6d9" stroke-width="3.7" stroke-linecap="round"/></svg> DubBot</div><small>Telegram &nbsp; / &nbsp; Առաջին փորձը Windows-ում</small></header>
 <main>
-<div class="banner"><div><span class="flag">Մինչև 120 վրկ &nbsp; · &nbsp; 19 ՄԲ &nbsp; · &nbsp; 6 լեզու</span>
-<h1>Նույն հոլովակը, երկու ձայնուղի</h1>
-<p>Լսիր թարգմանությունը կամ անցիր բնօրինակին հենց նույն MP4 ֆայլում։</p></div>
-<svg viewBox="0 0 200 100" aria-hidden="true" fill="none" stroke-width="5" stroke-linecap="round">
-<path stroke="#a7eccc" d="M6 23v8m10-15v22m10-26v30m10-34v38m10-25v12m10-19v26m10-21v16m10-12v8m10-18v28m10-36v44m10-29v14m10-18v22m10-13v4m10-13v22m10-25v28m10-33v38m10-25v12m10-16v20m10-13v6"/>
-<path stroke="#8ea5ff" d="M6 71v8m10-14v20m10-30v40m10-32v24m10-20v16m10-12v8m10-24v40m10-36v32m10-23v14m10-11v8m10-19v30m10-24v18m10-20v22m10-30v38m10-24v10m10-15v20m10-18v16m10-22v28m10-18v8"/></svg></div>
+<header><span class="logo">Vox<em>Bridge</em></span><span>Telegram · 6 լեզու · մինչև 3 ժամ</span></header>
+<h1>Որքա՞ն կարժենա ձայնավորումը</h1>
+<p>Հաշվիր մեկ լեզվի գինը և տես, թե քանի մասով կստանաս տեսանյութը։</p>
 <div class="grid">
 <section>
-<h2>Սկսիր առանց ծախսի</h2>
-<ol>
-<li><b>Ստեղծիր առանձին բոտ</b><p>Բացիր <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> և գրիր <code>/newbot</code>։ Դիր անուն և ազատ օգտանուն, որն ավարտվում է <code>bot</code>-ով։ Պատճենիր ստացած բանալին։</p></li>
-<li><b>Բացիր <code>START.cmd</code> ֆայլը</b><p>Այն այս էջի հետ նույն պանակում է։ Եթե ZIP ես ներբեռնել, նախ ընտրիր «Извлечь всё»։ Առաջին դաշտում տեղադրիր նոր բանալին։ Վճարովի ռեժիմը թող անջատված։ Սեղմիր «Պահել և գործարկել»։</p></li>
-<li><b>Գինը ստուգիր Telegram-ում</b><p>Բոտին գրիր <code>/start</code>։ Ուղարկիր քո 15 վայրկյանանոց անգլերեն խոսքը որպես MP4։ Ընտրիր «Русский», հետո՝ մոդելը։ Այս ռեժիմում բոտը միայն գին է հաշվում։</p></li>
-<li><b>Ցանկության դեպքում փորձիր ձայնավորումը</b><p>Բոտին գրիր <code>/id</code>։ Սև պատուհանում սեղմիր <code>Ctrl+C</code>, նորից բացիր <code>START.cmd</code>։ Մուտքագրիր ID-ն ու <a href="https://elevenlabs.io/app/developers/api-keys" target="_blank" rel="noopener">ElevenLabs API key</a>-ը։ Նշիր վճարովի ռեժիմը և գործարկիր։ Ուղարկիր նույն հոլովակը, ընտրիր լեզուն ու մոդելը, կարդա և հաստատիր։</p></li>
-</ol>
-<div class="note">Բանալիները տեղային <b>.env</b> ֆայլում են։ Դրանք մի՛ ուղարկիր չատով։ Օգտագործիր նյութեր, որոնց թարգմանելու և ձայները նմանակելու թույլտվություն ունես։</div>
-<details open><summary>Economy · խոսողներն ու ֆոնը առանձին</summary>
-<p>Բացիր <code>ECONOMY.cmd</code>։ Լրացրու <a href="https://aistudio.google.com/api-keys">Gemini</a> և <a href="https://fish.audio/app/api-keys/">Fish Audio</a> բանալիները։ Անվճար փորձարկման համար Fish-ի վճարովի ընտրանքը թող դատարկ։ Gemini-ն ունի իր սակագինը։ Բանալիները պահվում են տեղային <code>.env.economy</code> ֆայլում։</p>
-<p>Սեփականատիրոջ ռեժիմում գրիր <code>/economy</code>։ Ուղարկիր քո 10–30 վրկ հոլովակը, ընտրիր լեզուն ու <b>Economy</b>։ Առաջին հաստատումից հետո բոտը կբաժանի խոսքն ու ֆոնը, ապա Gemini-ին կուղարկի խոսքը։ Անվճար Fish-ի դեպքում մեկ հաստատումը թույլ է տալիս երկու ծառայությունների օգտագործումը։ Վճարովի Fish-ի դեպքում ստուգիր թարգմանության սկիզբը և առանձին հաստատիր գինը։ Մեկ օրական փորձը հաշվվում է Gemini-ի հարցումից անմիջապես առաջ։</p>
-<p>Շուրթերի պատկերը չի փոխվում։ <code>/sync</code>-ը վճարովի առանձին քայլ է։ Հաշվիչը նախատեսված է ElevenLabs-ի համար։</p></details>
-<details open><summary>Ուղարկել հղում</summary>
-<p>Երբ սեփականատիրոջ ռեժիմը միացված է, ուղարկիր մեկ հանրային հղում՝ YouTube, Shorts, հոլովակով էջ կամ ֆայլի ուղիղ հասցե։ Կարող ես նաև գրել <code>/link</code>։ Սահմանը 120 վրկ և 19 ՄԲ է։</p>
-<p>Բոտը փորձում է գտնել հոլովակը նաև էջի նվագարկչում։ Եթե ստացվի, ընտրիր լեզուն ու մոդելը և հաստատիր գինը 10 րոպեի ընթացքում։ Եթե կայքը փակ է կամ պահանջում է ստուգում, բոտը կառաջարկի ուղարկել ֆայլ, այլ հղում կամ միայն ձայնը։ Հղման ստուգումը կրեդիտ չի ծախսում։</p>
-<p><b>Երկար ֆայլ ունե՞ս համակարգչում։</b> Բացիր <code>CLIP.cmd</code>, ընտրիր տեսանյութը, գրիր սկիզբը (օրինակ՝ 00:12:30) և տևողությունը (1–120 վրկ)։ Սեղմիր «Պահել նոր MP4…» և ստացված ֆայլն ուղարկիր բոտին։</p></details>
-<details><summary>Հարմարեցնել շուրթերը պատրաստի ձայնին</summary>
-<p>Բոտի ուղարկած MP4-ի վրա ընտրիր <b>Reply / Ответить</b> և գրիր <code>/sync</code>։ Թարգմանությունը չի կրկնվի։ Նախ ստուգիր <a href="https://elevenlabs.io/app/developers/api-keys">API keys</a> → Edit → Lipsync → Write → Save Changes։</p>
-<p>Ընտրիր առաջին 5 վրկ-ն կամ ամբողջ հոլովակը (մինչև 60 վրկ)։ Հաստատելու դեպքում ElevenLabs-ին կուղարկվի նաև պատկերը՝ առաջին ձայնուղիով։ Օգտագործիր նյութը միայն պատկերված մարդկանց համաձայնությամբ։ Մինչև 1080p-ի դեպքում 5 վրկ-ն մոտ $0.28 է։ Համեմատության մեջ ձախում հին պատկերն է, աջում՝ շտկվածը։</p>
-<p><code>/limit</code> հրամանով ստուգիր մնացած փորձերը։ Ձայնավորումն ու շուրթերի ուղղումը կիսում են օրական սահմանը։</p></details>
-<details><summary>Ինչպե՞ս փոխել ձայնուղին</summary>
-<p>Ներբեռնիր վերադարձված MP4-ը, բացիր VLC-ով և ընտրիր Audio → Audio Track → Original կամ AI Dub։ MP3 և M4A ֆայլերի դեպքում կստանաս թարգմանված MP3։</p></details>
+<h2>Պատվերի հաշվիչ</h2>
+<nav aria-label="Տևողություն"><button data-min="1">1 ր</button><button data-min="45">45 ր</button><button data-min="60">1 ժ</button><button data-min="180">3 ժ</button></nav>
+<label>Տևողություն՝ րոպե<input id="mins" type="number" min="0.01" max="180" step="any" value="60"></label>
+<label>Մեկ ժամի հաշվարկային ինքնարժեք՝ USD<input id="cost" type="number" min=".0001" max="100" step="any" value="1.50"></label>
+<label>Մեկ Stars-ի հաշվարկային պարգև՝ USD<input id="rate" type="number" step="any" min=".0001" max="100" value=".013"></label>
+<div class="result" aria-live="polite">
+<div class="line">Գնորդը վճարում է <strong id="stars">231 ⭐</strong></div>
+<div class="line">Ինքնարժեք <span id="base"></span></div>
+<div class="line">Կրկնակի գին <span id="target"></span></div>
+<div class="line">MP4 ֆայլեր <span id="parts"></span></div>
+</div>
+<small>Օրինակային հաշվարկ է։ Գնորդի վճարած դոլարային արժեքը կախված է Stars-ի ձեռքբերման գնից։ Այստեղ փոփոխությունները չեն փոխում բոտի կարգավորումները։</small>
 </section>
 <section>
-<h2>Որքա՞ն կարժենա մեկ պատվերը</h2>
-<small>Ընտրիր օրինակ կամ գրիր տևողությունը։ Հաշվարկը տեղային է։</small>
-<div><button data-time="0.25">15 վրկ</button> <button data-time="1">1 րոպե</button> <button data-time="45">Սերիա · 45 ր</button> <button data-time="90">Ֆիլմ · 90 ր</button></div>
-<div class="fields"><label>Տևողություն (րոպե)<input id="minutes" type="number" min=".01" max="1440" step="any" value="1"></label>
-<label>Լեզուների քանակ<input id="languages" type="number" min="1" max="6" step="1" value="1"></label></div>
-<label>ElevenLabs-ի սակագին<select id="model">
-<option value="0.50">v1 · առանց ջրանիշի · $0.50/րոպե</option>
-<option value="0.33">v1 · ջրանիշով · $0.33/րոպե</option>
-<option value="2.20">v2.5 · $2.20/րոպե</option>
-<option value="3.30">Lipsync · մինչև 1080p · $3.30/րոպե</option></select></label>
-<span id="limit"></span>
-<label>Ամբողջ պատվերի վաճառքի գին ($) <input id="sale" type="number" placeholder="Ըստ ցանկության" min="0" step="any"></label>
-<div class="bill" aria-live="polite">
-<small>Ընտրված մշակման մոտավոր արժեքը</small>
-<strong id="total"></strong>
-<div id="diff" hidden><hr><div class="row"><span>Վաճառքից կմնա մինչև մյուս ծախսերը</span><span class="output" id="left"></span></div></div>
-</div>
-<small>Մեկ րոպե յուրաքանչյուր լեզվի համար առանձին է հաշվվում։ Այստեղ ներառված չեն բաժանորդագրությունը, սերվերը, վճարային միջնորդավճարները, կրկնակի փորձերն ու խմբագրումը։ Ստուգիր հաշվի իրական սակագինը։</small>
-<details open><summary>Ինչո՞ւ է բոտի գինը երբեմն տարբեր</summary>
-<p>Բոտը v1-ի համար հաշվում է $0.50/րոպե։ Ջրանիշի ռեժիմը բոտում առանձին չի ընտրվում։ Ստեղծված նախագիծը կարող է վճարովի լինել դեռ մինչև արդյունքը ստանալը։ Եթե կապն ընդհատվի, ստուգիր ElevenLabs-ի նախագծերը՝ նոր փորձից առաջ։</p></details>
-<details><summary>Որտե՞ղ են պահվում ֆայլերը</summary>
-<p>Վճարովի հաստատումից հետո բոտը ներբեռնում է ֆայլը Telegram-ից և միայն ձայնն է ուղարկում ElevenLabs-ին։ Տեղային ժամանակավոր ֆայլերը մշակման ավարտին մաքրվում են։ Telegram-ի հաղորդագրություններն ու ElevenLabs-ի նախագծերն ավտոմատ չեն ջնջվում։</p>
-<p>Բոտը կաշխատի, քանի դեռ համակարգիչը միացված է, պատուհանը բաց է ու ինտերնետ կա։</p></details>
+<h2>Սկսիր Windows-ում</h2>
+<ol>
+<li>Տեղադրիր Python 3.11։ Բացիր <code>ECONOMY.cmd</code> ու լրացրու Gemini-ի և Fish-ի բանալիները։</li>
+<li>Բացիր <code>START.cmd</code>։ Գրիր Telegram-ի բանալին։ Քո ID-ն կգտնես բոտին <code>/id</code> ուղարկելով։</li>
+<li>Նորից բացիր <code>START.cmd</code>։ Լրացրու ID-ն և միացրու սեփականատիրոջ փորձերը։ Կարճ նյութով նախ ստուգիր որակը։</li>
+<li>Երկար նյութի համար գրիր <code>/dub</code> ու մեկ բաց MP4 հղում։ Կամ նույն հրամանով պատասխանիր քո ֆայլին։</li>
+</ol>
+<details open><summary>Ինչպե՞ս միացնել վաճառքը</summary>
+<p>Սկզբում վաճառքն անջատված է։ Միայն պատրաստ լինելուց հետո ընտրիր վճարովի Fish S3 Pro, պատճենիր <code>.env.shop.example</code>-ը որպես <code>.env.shop</code>, գրիր աջակցության Telegram օգտանունը և սահմանիր <code>SALES_ENABLED=1</code>։ Վերագործարկիր մեկ օրինակ։ Լրացուցիչ քայլերը <code>README.md</code>-ում են։</p></details>
+<details><summary>Ինչպե՞ս եմ ստանում գումարը</summary>
+<p>Գնորդը տեսնում է վերջնական գինը և հաստատում հաշիվը Telegram-ում։ Stars-ը գնում են բոտի հաշվեկշռին։ Բանկային հաշիվ միացված չէ։ Վճարման աջակցության համար՝ <code>/paysupport</code>։</p></details>
+<details><summary>Ի՞նչ ֆայլեր են ընդունվում</summary>
+<p>Telegram-ով՝ MP4, MP3 և M4A մինչև 19 ՄԲ։ Ավելի մեծ MP4-ի համար ուղարկիր հանրային HTTPS հղում՝ մինչև 2 ԳԲ։ Տեսանյութի մեկ մասը մինչև 5 րոպե է, ձայնինը՝ 30։ Շուրթերի խմբագրումը առանձին է՝ <code>/sync</code>, մինչև 60 վրկ։</p></details>
 </section>
 </div>
-<footer>Աղբյուրներ &nbsp; <a href="https://elevenlabs.io/pricing/api">Գներ</a>
-<a href="https://elevenlabs.io/docs/api-reference/dubbing/create-project">Նախագծի ստեղծում</a>
-<a href="https://elevenlabs.io/docs/overview/capabilities/lipsync">Lipsync</a>
-<a href="https://elevenlabs.io/docs/overview/capabilities/dubbing">Ձայնի նմանություն</a>
-<a href="https://elevenlabs.io/docs/help-center/product/dubbing/which-languages-are-supported-in-dubbing">Լեզուներ</a>
-<a href="https://core.telegram.org/bots/api#getfile">Telegram</a></footer></main>
+<footer><a href="https://core.telegram.org/bots/payments-stars">Telegram Stars</a>
+<a href="https://telegram.org/tos/bot-developers">Վճարման պայմաններ</a>
+<a href="https://docs.fish.audio/developer-guide/models-pricing/pricing-and-rate-limits">Fish Audio</a>
+<a href="https://ai.google.dev/gemini-api/docs/pricing">Gemini</a></footer>
+</main>
 <script>
-const get = id => document.getElementById(id);
-const money = v => new Intl.NumberFormat("en-US",{style:"currency",currency:"USD"}).format(v);
-const min=get("minutes"), langs=get("languages"), sale=get("sale");
-function refresh(){
- const m=min.valueAsNumber, l=langs.valueAsNumber;
- const ok=m>0 && m<=1440 && l>=1 && l<=6 && Number.isInteger(l);
- const cost=Math.ceil(m*l*Number(get("model").value)*100-1e-8)/100;
- get("total").textContent=ok?money(cost):"—";
- get("diff").hidden=!ok || !(sale.valueAsNumber>=0);
- get("left").textContent=get("diff").hidden?"":money(sale.valueAsNumber-cost);
- get("limit").textContent=!ok?"Գրիր մինչև 1440 րոպե և 1–6 լեզու։":m>1||l>1?
- "Միայն հաշվարկի օրինակ։ Բոտը մեկ անգամում մշակում է մինչև 1 րոպե՝ մեկ լեզվով։":"Բոտի փորձնական սահմանը՝ 1 րոպե, 1 լեզու, 19 ՄԲ։";
- document.querySelectorAll("[data-time]").forEach(b=>b.setAttribute("aria-pressed",String(Number(b.dataset.time)===m)));
+const el=id=>document.getElementById(id), presets=document.querySelectorAll('[data-min]');
+function update(){
+ const m=el('mins').valueAsNumber, c=el('cost').valueAsNumber, r=el('rate').valueAsNumber;
+ const base=m*c/60, n=Math.ceil(2*base/r-1e-10);
+ const ok=m>=.01 && m<=180 && c>=.0001 && c<=100 && r>=.0001 && r<=100 && n<=10000;
+ el('stars').textContent=ok?n+' ⭐':'—';
+ el('base').textContent=ok?'$'+base.toFixed(2):'—';
+ el('target').textContent=ok?'$'+(base*2).toFixed(2):'—';
+ el('parts').textContent=ok?String(Math.ceil(m/5)):'—';
+ presets.forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.min===m)));
 }
-document.querySelectorAll("[data-time]").forEach(b=>b.onclick=()=>{min.value=b.dataset.time;refresh()});
-document.querySelectorAll("input,select").forEach(el=>el.oninput=refresh);
-refresh();
-</script></html>
+presets.forEach(b=>b.onclick=()=>{el('mins').value=b.dataset.min;update()});
+document.querySelectorAll('input').forEach(f=>f.oninput=update);
+update();
+</script>
+</html>

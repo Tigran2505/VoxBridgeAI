@@ -20,12 +20,12 @@ class MediaError(Exception):
     pass
 
 
-def ffmpeg(*args):
+def ffmpeg(*args, timeout=90):
     command = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-n", "-hide_banner",
                "-nostats", "-loglevel", "info", *map(str, args)]
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, timeout=90,
+                                stderr=subprocess.PIPE, timeout=timeout,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MediaError("FFmpeg-ը չկարողացավ մշակել ֆայլը։") from exc

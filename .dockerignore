@@ -11,6 +11,9 @@
 !lipsync.py
 !video_links.py
 !web_video.py
+!orders.py
+!storefront.py
+!longform.py
 !setup_bot.py
 !clip_tool.py
 !test_*.py

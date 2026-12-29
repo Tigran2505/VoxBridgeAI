@@ -115,7 +115,7 @@ class PublicResolver(ThreadedResolver):
         return records
 
 
-def youtube_metadata(video_id):
+def youtube_metadata(video_id, *, seconds_limit=MAX_SECONDS):
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         raise MediaError(YT_ERROR)
     # Metadata only, no user config, browser credentials, playlists, or downloaded plugins.
@@ -136,12 +136,12 @@ def youtube_metadata(video_id):
         raise MediaError(YT_ERROR) from err
     if info.get("id") != video_id or info.get("is_live") or info.get("_type") in ("playlist", "multi_video"):
         raise MediaError(YT_ERROR)
-    if float(info.get("duration") or 0) > MAX_SECONDS:
-        raise MediaError(LENGTH)
+    if float(info.get("duration") or 0) > seconds_limit:
+        raise MediaError(LENGTH if seconds_limit == MAX_SECONDS else "Առավելագույնը 3 ժամ է։")
     return info
 
 
-def select_sources(info):
+def select_sources(info, *, byte_limit=MAX_BYTES):
     """Pick an MP4 with sound or MP4 + M4A, in descending quality within the budget."""
     formats = [f for f in info.get("formats", []) if f.get("protocol") == "https"
                and f.get("url") and not f.get("has_drm") and not f.get("fragments")]
@@ -164,10 +164,12 @@ def select_sources(info):
 
     for parts in sorted(candidates, key=rank, reverse=True):
         size = sum(p.get("filesize") or p.get("filesize_approx") or 0 for p in parts)
-        if size > MAX_BYTES:
+        if size > byte_limit:
             continue
         return [(public_url(p["url"], google_video=True), (p.get("http_headers") or {}).get("User-Agent"))
                 for p in parts]
+    if candidates and byte_limit > MAX_BYTES:
+        raise MediaError("Ֆայլը չափազանց մեծ է։ Փորձիր ավելի ցածր որակ։")
     raise MediaError(LIMIT if candidates else YT_ERROR)
 
 

@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 !.env.docker.example
+!.env.shop.example
+shop-data/
 VoxBridgeAI-server.zip
 __pycache__/
 *.sqlite3*

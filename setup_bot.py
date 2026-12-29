@@ -54,9 +54,9 @@ def main():
     key = field("ELEVENLABS_API_KEY", "3. ElevenLabs API key  ·  միայն Economy-ի համար պարտադիր չէ", True)
     limit = field("DAILY_LIMIT", "Օրական փորձերի քանակը (1–10)", default="1")
     enabled = tk.BooleanVar(value=config.get("PAID_ENABLED") == "1")
-    ttk.Checkbutton(frame, text="Թույլատրել վճարովի փորձերը միայն իմ ID-ով",
+    ttk.Checkbutton(frame, text="Թույլատրել մշակումը · վաճառքը միանում է առանձին",
                     variable=enabled).pack(anchor="w", pady=(14,5))
-    ttk.Label(frame, text="Յուրաքանչյուր փորձից առաջ բոտը կխնդրի հաստատում։\n"
+    ttk.Label(frame, text="Յուրաքանչյուր պատվերի համար պետք է հաստատում։\n"
               "Բանալիները պահվում են տեղային .env ֆայլում։ Մի՛ տարածիր այն։",
               foreground="#4d5362").pack(anchor="w", pady=(0,14))
     start = False
