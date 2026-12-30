@@ -82,7 +82,7 @@ def register(router, store):
         totals = store.book.totals()
         count, stars = totals.get("done", (0, 0))
         pending, returns = totals.get("refund", (0, 0))
-        state = "բաց" if store.available() else "փակ"
+        state = "բաց" if await store.accepting(fresh=True) else "փակ"
         text = (f"Վաճառք՝ {state}\nԱռաքված՝ {count} · {stars} ⭐\n"
                 f"Սպասող վերադարձներ՝ {pending} · {returns} ⭐\n/balance · /withdraw")
         markup = None
@@ -95,6 +95,10 @@ def register(router, store):
             text += "\nԿառավարումը՝ SALES_ENABLED կարգավորմամբ։"
         if not store.available(True):
             text += "\nՍտուգիր PAID_ENABLED-ը, Economy-ի բանալիները և UVR-ը։"
+        elif store.selling and state == "փակ":
+            text += ("\nFish API-ի մնացորդը սպառված է։ Լիցքավորելուց հետո գրիր /sales։"
+                     if store.credit.last is False else
+                     "\nՍտուգիր Fish API-ի մնացորդը, բանալին և billing:read թույլտվությունը։")
         await msg.answer(text, reply_markup=markup, protect_content=True)
 
     @router.callback_query(F.data.startswith("shop|"))
@@ -138,7 +142,10 @@ def register(router, store):
             return
         challenge = None
         store.set_sales(True)
-        await msg.edit_text("Վաճառքը բաց է։ /sales · /balance")
+        if await store.accepting(fresh=True):
+            await msg.edit_text("Վաճառքը բաց է։ /sales · /balance")
+        else:
+            await msg.edit_text("Միացումը պահվեց։ Վճարումներն առայժմ փակ են։ Ստուգիր /sales։")
 
     @router.message(Command("support", "paysupport"))
     async def support(msg: Message, bot: Bot, command: CommandObject):

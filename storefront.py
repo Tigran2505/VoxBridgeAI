@@ -11,11 +11,12 @@ from dataclasses import replace
 from aiogram import Bot, F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
                            LabeledPrice, Message, PreCheckoutQuery)
 
+from availability import CreditCheck
 import eco_config
 import eco_model
 import longform
@@ -66,6 +67,8 @@ class Store:
         self.loading = False
         self.cooldown = {}
         self.recorded = {}
+        self.progress = {}
+        self.credit = CreditCheck()
         self.wake = asyncio.Event()
         self.refund_lock = asyncio.Lock()
 
@@ -85,6 +88,13 @@ class Store:
     def set_sales(self, enabled):
         self.book.set_sales(self.cfg.owner, self.shop, enabled)
         self.selling = enabled
+
+    async def accepting(self, *, fresh=False):
+        if not self.available():
+            return False
+        keys = self.keys(False)
+        funded = await self.credit.check(keys, fresh=fresh)
+        return bool(funded and self.available() and self.keys(False).version() == keys.version())
 
     def folder(self, oid):
         if not ORDER_ID.fullmatch(oid):
@@ -121,7 +131,7 @@ class Store:
     async def prepare(self, message, bot, link, *, attachment=None):
         uid = message.from_user.id
         owner = uid == self.cfg.owner
-        if not self.available(owner):
+        if not self.available(owner) or (not owner and not await self.accepting()):
             item = message.video or message.audio
             seconds = getattr(item, "duration", 0) or 0
             if not owner and 0 < seconds <= 10800:
@@ -187,6 +197,10 @@ class Store:
         state = row["state"]
         label = {"choose":"Ընտրիր լեզուն", "quoted":"Սպասում եմ հաստատմանը", "invoice":"Սպասում եմ վճարմանը",
                  "checkout":"Ստուգում եմ վճարումը", "paid":"Հերթում է", "running":"Մշակվում է"}[state]
+        if state == "paid":
+            label += f" · հերթում քո տեղը՝ {self.book.position(row['id'])}"
+        elif state == "running":
+            label = self.progress.get(row["id"], label)
         buttons = menu(row["id"]) if state in ("choose", "quoted", "invoice") else None
         await msg.answer(f"#{row['id'][:8]} · {label}", reply_markup=buttons)
 
@@ -234,6 +248,11 @@ class Store:
             await cb.answer()
             await msg.edit_text("Ընդունված է։ /status")
             return
+        if not await self.accepting(fresh=True):
+            if self.book.change(oid, uid, "quoted", "cancelled"):
+                self.discard(oid)
+                await msg.edit_text(OFF)
+            return await cb.answer(OFF)
         if not self.book.change(oid, uid, "quoted", "invoice"):
             return await cb.answer(EXPIRED)
         await cb.answer()
@@ -255,7 +274,10 @@ class Store:
         ok = False
         if oid:
             row = self.book.get(oid)
-            if self.ready(row) and row["stars"] and shutil.disk_usage(self.root).free >= 3_000_000_000:
+            if (row and row["state"] == "invoice" and row["uid"] == query.from_user.id
+                    and row["stars"] == query.total_amount > 0 and query.currency == "XTR"
+                    and self.ready(row) and shutil.disk_usage(self.root).free >= 3_000_000_000
+                    and await self.accepting(fresh=True)):
                 ok = self.book.checkout(oid, query.from_user.id, query.currency, query.total_amount)
         await query.answer(ok=bool(ok), error_message=None if ok else "Պատվերը հասանելի չէ։ Գումար չի գանձվել։")
 
@@ -323,6 +345,7 @@ class Store:
             async def progress(done, total):
                 nonlocal last
                 pct = int(done * 100 / total)
+                self.progress[oid] = f"Մշակում եմ · {pct}%" if pct < 100 else "Պատրաստում եմ ֆայլերը"
                 if pct >= last + 10 and pct < 100:
                     last = pct
                     with contextlib.suppress(Exception):
@@ -332,8 +355,17 @@ class Store:
             if not outputs:
                 raise MediaError("Արդյունքը դատարկ է։")
             for n, path in enumerate(outputs, 1):
-                await bot.send_document(uid, FSInputFile(path), request_timeout=1800,
-                                        caption=f"{label} · {LANGS[row['lang']][0]} · {n}/{len(outputs)}")
+                self.progress[oid] = f"Ուղարկում եմ · {n}/{len(outputs)}"
+                caption = f"{label} · {LANGS[row['lang']][0]} · {n}/{len(outputs)}"
+                for attempt in range(3):
+                    try:
+                        await bot.send_document(uid, FSInputFile(path), request_timeout=1800, caption=caption)
+                        break
+                    except TelegramRetryAfter as exc:
+                        # Telegram explicitly refused this upload. Never retry an ambiguous delivery.
+                        if attempt == 2 or not 0 <= exc.retry_after <= 120:
+                            raise
+                        await asyncio.sleep(exc.retry_after + 1)
             delivered = True
             with contextlib.suppress(Exception):
                 await status.edit_text(f"{label} · Պատրաստ է։")
@@ -345,6 +377,7 @@ class Store:
             with contextlib.suppress(Exception):
                 await bot.send_message(uid, f"{label} · {reason}")
         finally:
+            self.progress.pop(oid, None)
             self.book.finish(row, delivered)
             self.discard(oid)
         if row["stars"] and not delivered:
@@ -411,7 +444,7 @@ class Store:
         @r.message(Command("price"))
         async def price(msg: Message):
             text = f"1 ժամ՝ {self.shop.price(3_600_000)} ⭐։ Վերջնական գինը կտեսնես վճարումից առաջ։"
-            await msg.answer(text if self.available() else f"Օրինակ՝ 1 ժամ ≈ {self.shop.price(3_600_000)} ⭐։ {OFF}")
+            await msg.answer(text if await self.accepting() else f"Օրինակ՝ 1 ժամ ≈ {self.shop.price(3_600_000)} ⭐։ {OFF}")
 
         @r.message()
         async def intake(msg: Message, bot: Bot):
@@ -429,7 +462,7 @@ class Store:
                 await msg.answer(str(uid))
                 return
             if command in ("/start", "/help") or (not text and not item):
-                if not self.available(owner):
+                if not self.available(owner) or (not owner and not await self.accepting()):
                     await msg.answer(f"VoxBridge · {OFF}\nԳնի օրինակ՝ /price · Քո ID-ն՝ /id")
                     return
                 limit = "2 ԳԲ" if bot.session.api.is_local else "19 ՄԲ"

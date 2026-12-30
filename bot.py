@@ -23,6 +23,7 @@ from dotenv import dotenv_values
 import lipsync
 import eco_config
 import eco_model
+import operations
 import video_links
 from orders import Shop
 from storefront import Store
@@ -674,37 +675,49 @@ async def main():
     queue = Queue()
     shop = Shop.load()
     async with Bot(token=token, session=bot_session()) as bot:
-        me = await bot.get_me()
-        if (await bot.get_webhook_info()).url:
-            raise SystemExit("Telegram webhook active. Cannot use polling.")
-        store = Store(DATABASE.parent / "shop-data" / str(bot.id), shop, cfg, DATABASE, queue)
-        store.cleanup(startup=True)
-        dp.include_router(store.router())
-        dp.include_router(handlers(cfg, queue))
-        last_poll = None
+        root = DATABASE.parent / "shop-data" / str(bot.id)
+        with operations.exclusive(root):
+            await serve(bot, cfg, shop, dp, queue, root)
 
-        @bot.session.middleware()
-        async def polling_status(make_request, bot, method):
-            nonlocal last_poll
-            result = await make_request(bot, method)
-            if isinstance(method, GetUpdates) and result:
+
+async def serve(bot, cfg, shop, dp, queue, root):
+    supervised = os.environ.get("VOX_SUPERVISED") == "1"
+    monitor = operations.Monitor(operations.PULSE if supervised else None)
+    me = await bot.get_me()
+    if (await bot.get_webhook_info()).url:
+        raise SystemExit("Telegram webhook active. Cannot use polling.")
+    store = Store(root, shop, cfg, DATABASE, queue)
+    store.cleanup(startup=True)
+    dp.include_router(store.router())
+    dp.include_router(handlers(cfg, queue))
+    last_poll = None
+
+    @bot.session.middleware()
+    async def polling_status(make_request, bot, method):
+        nonlocal last_poll
+        result = await make_request(bot, method)
+        if isinstance(method, GetUpdates):
+            if result:
                 store.journal(result)
-            now = time.monotonic()
-            if isinstance(method, GetUpdates) and (last_poll is None or now - last_poll >= 60):
-                print("Telegram: polling OK")
-                last_poll = now
-            return result
+            monitor.poll_ok()
+        now = time.monotonic()
+        if isinstance(method, GetUpdates) and (last_poll is None or now - last_poll >= 60):
+            print("Telegram: polling OK")
+            last_poll = now
+        return result
 
-        print(f"@{me.username} ·", "Հաստատմամբ վճարովի փորձ" if cfg.enabled else "Միայն գնի հաշվարկ")
-        print("Դադարեցնելու համար՝ Ctrl+C")
-        print("Stars sales:", "enabled" if store.available() else "closed")
-        workers = [asyncio.create_task(store.worker(bot)), asyncio.create_task(store.maintenance(bot))]
-        try:
-            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), close_bot_session=False)
-        finally:
-            for task in workers:
-                task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+    print(f"@{me.username} ·", "Հաստատմամբ վճարովի փորձ" if cfg.enabled else "Միայն գնի հաշվարկ")
+    print("Դադարեցնելու համար՝ Ctrl+C")
+    print("Stars sales:", "enabled" if await store.accepting() else "closed (check /sales)")
+    workers = [asyncio.create_task(store.worker(bot)), asyncio.create_task(store.maintenance(bot))]
+    if supervised:
+        workers.append(asyncio.create_task(monitor.supervise(dp, store)))
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), close_bot_session=False)
+    finally:
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
 
 
 if __name__ == "__main__":

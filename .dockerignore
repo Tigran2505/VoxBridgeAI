@@ -13,6 +13,9 @@
 !web_video.py
 !orders.py
 !merchant.py
+!availability.py
+!operations.py
+!preflight.py
 !storefront.py
 !longform.py
 !setup_bot.py

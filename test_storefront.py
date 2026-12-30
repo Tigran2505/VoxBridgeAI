@@ -92,7 +92,8 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
         self.root = Path(tmp.name)
         self.store = Store(self.root, orders.Shop(True, "ExampleSupport"), bot.Settings(9,enabled=True),
                            self.root/"usage.db", bot.Queue())
-        for mock in (patch("eco_config.load",return_value=KEYS),patch("eco_model.MODEL",Path(__file__)),
+        for mock in (patch("availability.fish_funded",return_value=True),
+                     patch("eco_config.load",return_value=KEYS),patch("eco_model.MODEL",Path(__file__)),
                      patch("eco_model.installed", return_value=True),
                      patch("shutil.disk_usage",return_value=SimpleNamespace(free=10**11))):
             mock.start()
@@ -131,6 +132,39 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
         api.refund_star_payment.assert_awaited_once_with(user_id=7,telegram_payment_charge_id="charge")
         render.assert_awaited_once()
         self.assertIsNone(self.store.book.next())
+
+    async def test_insufficient_credit_blocks_invoice_and_checkout(self):
+        folder = self.store.folder(OID)
+        folder.mkdir()
+        (folder/"source.mp4").write_bytes(b"test")
+        book = self.store.book
+        book.create(OID,7,".mp4",3_600_000,231,KEYS.model)
+        book.change(OID,7,"choose","quoted",language="ru")
+        dp = Dispatcher()
+        dp.include_router(self.store.router())
+        user = {"id":7,"is_bot":False,"first_name":"Buyer"}
+        msg = {"message_id":3,"date":1730000000,"chat":{"id":7,"type":"private"},"from":user}
+        async with Bot("123:fake") as api:
+            api.session.make_request = AsyncMock(return_value=True)
+            with patch("availability.fish_funded",return_value=False):
+                await dp.feed_update(api,Update(update_id=2,callback_query={
+                    "id":"test","from":user,"message":msg,"chat_instance":"a","data":f"vb|{OID}|confirm"}))
+            self.assertEqual(book.get(OID)["state"],"cancelled")
+            self.assertNotIn("sendInvoice",[c.args[1].__api_method__ for c in api.session.make_request.await_args_list])
+        oid="f"*32
+        self.store.folder(oid).mkdir()
+        (self.store.folder(oid)/"source.mp4").write_bytes(b"test")
+        book.create(oid,7,".mp4",3_600_000,231,KEYS.model)
+        book.change(oid,7,"choose","quoted",language="ru")
+        book.change(oid,7,"quoted","invoice")
+        query=SimpleNamespace(invoice_payload=orders.REFERENCE+oid,from_user=SimpleNamespace(id=7),
+                              currency="XTR",total_amount=231,answer=AsyncMock())
+        with patch("availability.fish_funded",side_effect=[True,None,False,True]):
+            self.assertTrue(await self.store.accepting(fresh=True))
+            for expected in (False,False,True):
+                await self.store.checkout(query)
+                self.assertEqual(query.answer.await_args.kwargs["ok"],expected)
+        self.assertIsNone(book.next())
 
     async def test_no_auto_upgrade_owner_or_trial(self):
         row = self.paid()
@@ -255,7 +289,8 @@ class Merchant(unittest.IsolatedAsyncioTestCase):
         self.api.me = AsyncMock(return_value=SimpleNamespace(id=123, username="ExampleBot"))
         self.api.get_my_star_balance = AsyncMock(return_value=SimpleNamespace(amount=1300,nanostar_amount=500000000))
         trial = eco_config.Keys(KEYS.gemini,KEYS.fish)
-        for mock in (patch("eco_config.load",return_value=trial),patch("eco_model.MODEL",Path(__file__)),
+        for mock in (patch("availability.fish_funded",return_value=True),
+                     patch("eco_config.load",return_value=trial),patch("eco_model.MODEL",Path(__file__)),
                      patch("eco_model.installed",return_value=True),
                      patch("shutil.disk_usage",return_value=SimpleNamespace(free=10**11))):
             mock.start()

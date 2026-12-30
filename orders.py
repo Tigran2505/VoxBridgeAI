@@ -175,6 +175,12 @@ class Book:
                 db.execute("UPDATE orders SET state='running' WHERE id=?", (row["id"],))
             return row
 
+    def position(self, oid):
+        with self.transaction() as db:
+            return db.execute("""SELECT COUNT(*) FROM orders q JOIN orders current ON current.id=?
+                WHERE q.state='running' OR (q.state='paid' AND
+                (q.created, q.rowid) <= (current.created, current.rowid))""", (oid,)).fetchone()[0]
+
     def finish(self, row, delivered):
         with self.transaction() as db:
             result = "done" if delivered else "failed"

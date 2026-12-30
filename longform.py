@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import wave
 
 import aiohttp
+import numpy as np
 
 import economy
 import video_links as links
@@ -127,6 +128,11 @@ def cut(src, wav, start_ms, length_ms):
     with wave.open(str(wav), "rb") as audio:
         if abs(audio.getnframes() - round(length_ms * RATE / 1000)) > RATE * .1:
             raise MediaError("Ձայնուղու հատվածը թերի է։")
+        # Only digital silence can skip separation. Preserve quiet dialogue and music.
+        while block := audio.readframes(RATE):
+            if np.frombuffer(block, dtype="<i2").any():
+                return True
+        return False
 
 
 def append_pcm(out, wav, start_ms, length_ms):
@@ -141,9 +147,40 @@ def append_pcm(out, wav, start_ms, length_ms):
     out.writeframesraw(pcm.ljust(frames * 4, b"\0"))
 
 
+def copy_whole_video(src, audio_args, dest, length):
+    """Keep the original H.264 frames only if the entire clip fits a single delivery."""
+    if src.stat().st_size + length * 16 + 500_000 > MAX_DELIVERY:
+        return False
+    try:
+        report = ffmpeg(*source_args(src), "-map", "0:V:0", "-frames:v", 1,
+                        "-c:v", "copy", "-f", "null", "-").partition("Stream mapping:")[0]
+        size = re.search(r"Video: h264\b[^\n]*?\byuv420p\b[^\n]*?, (\d+)x(\d+)\b", report)
+        duration = re.search(r"Duration: (\d+):(\d+):([\d.]+), start: ([-\d.]+)", report)
+        if (not size or not duration or int(size[1]) > 1280 or int(size[2]) > 720
+                or "rotation of" in report or abs(float(duration[4])) > .05):
+            return False
+        ms = round(1000 * (int(duration[1])*3600 + int(duration[2])*60 + float(duration[3])))
+        if ms != length:
+            return False
+        with TemporaryDirectory(dir=dest.parent) as tmp:
+            out = Path(tmp) / "mux.mp4"
+            ffmpeg(*source_args(src), *audio_args, "-map", "0:V:0", "-map", "1:a:0",
+                   "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-t", length / 1000,
+                   "-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",
+                   out, timeout=300)
+            if not 100 < out.stat().st_size <= MAX_DELIVERY:
+                return False
+            out.replace(dest)
+            return True
+    except (MediaError, OSError, ValueError):
+        return False
+
+
 def encode_part(src, wav, dest, offset, length):
     args = ["-protocol_whitelist", "file", "-f", "wav", "-i", wav]
     if dest.suffix == ".mp4":
+        if offset == 0 and copy_whole_video(src, args, dest, length):
+            return
         args = ["-ss", offset / 1000, *source_args(src), *args, "-map", "0:V:0", "-map", "1:a:0",
                 "-vf", "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
                 "-c:v", "libx264", "-preset", "veryfast", "-threads", 2, "-pix_fmt", "yuv420p",
@@ -177,15 +214,16 @@ async def render_order(src, duration_ms, language, keys, progress):
                 for start, size in spans(length, ANALYSIS_MS):
                     with TemporaryDirectory(dir=tmp) as stage:
                         wav = Path(stage) / "voice.wav"
-                        await asyncio.to_thread(cut, src, wav, offset + start, size)
-                        try:
-                            plan = await economy.plan_audio(wav, language, keys, approved, allow_narrator=True)
-                        except economy.NoSpeech:
-                            result = wav
-                        else:
-                            result = await economy.generate(wav, plan, keys, pcm_only=True)
-                            spoken += len(plan.lines)
-                            del plan
+                        result = wav
+                        if await asyncio.to_thread(cut, src, wav, offset + start, size):
+                            try:
+                                plan = await economy.plan_audio(wav, language, keys, approved, allow_narrator=True)
+                            except economy.NoSpeech:
+                                pass
+                            else:
+                                result = await economy.generate(wav, plan, keys, pcm_only=True)
+                                spoken += len(plan.lines)
+                                del plan
                         await asyncio.to_thread(append_pcm, track, result, offset + start, size)
                     await progress(offset + start + size, duration_ms)
             await asyncio.to_thread(encode_part, src, audio, dest, offset, length)
