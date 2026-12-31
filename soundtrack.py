@@ -74,6 +74,49 @@ def clean_bed(bed, vocals, intervals):
     return result[SIZE:SIZE+len(bed)]
 
 
+def trim_long_pauses(voice, excess):
+    """Take time from the quiet middle of long TTS pauses, never from speech."""
+    block = RATE // 100
+    if excess <= 0 or len(voice) < 25 * block:
+        return voice
+    peaks = np.maximum.reduceat(np.max(np.abs(voice), axis=1), np.arange(0, len(voice), block))
+    quiet = peaks < min(.003, peaks.max() * .012)
+    edges = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
+    # Keep at least 160 ms at each break and protect both phrase boundaries.
+    gaps = [(int(a), int(b)) for a, b in edges if a and b < len(peaks) and b-a >= 20]
+    capacity = sum((b-a-16)*block for a, b in gaps)
+    if not capacity:
+        return voice
+    left, pieces = 0, []
+    for a, b in gaps:
+        room = (b-a-16)*block
+        remove = min(room, round(excess*room/capacity))
+        capacity -= room
+        excess -= remove
+        if remove <= 0:
+            continue
+        middle = (a+b)*block//2 - remove//2
+        # Crossfade only inside near silence, well clear of consonants.
+        fade = RATE//250
+        blend = np.linspace(0, 1, fade, dtype=voice.dtype)[:, None]
+        after = middle + remove
+        pieces.extend((voice[left:middle], voice[middle:middle+fade]*(1-blend)
+                       + voice[after:after+fade]*blend))
+        left = after+fade
+    return np.concatenate([*pieces, voice[left:]])
+
+
+def balance_take(voice, tone):
+    """Match active speech levels, leaving the dynamics inside each take intact."""
+    block = RATE//25
+    power = np.add.reduceat(np.mean(voice**2, axis=1), np.arange(0, len(voice), block))/block
+    active = power[power > power.max()*.01]
+    level = float(np.sqrt(active.mean())) if len(active) else 0.
+    target = {"whisper": .082, "restrained": .099, "sad": .103,
+              "angry": .124, "urgent": .124, "excited": .124}.get(tone, .115)
+    voice *= min(8, target/max(.001, level), .86/max(.001, float(np.max(np.abs(voice)))))
+
+
 def mix_dialogue(background, voice):
     """Subtle stereo reflections and a soft peak limit, without hard volume jumps."""
     layered = voice.copy()

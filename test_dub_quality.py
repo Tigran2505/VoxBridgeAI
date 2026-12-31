@@ -115,6 +115,75 @@ class Parallel(unittest.IsolatedAsyncioTestCase):
 
 
 class Dialogue(unittest.IsolatedAsyncioTestCase):
+    async def test_armenian_review_hears_both_sides_even_when_drafts_are_easy(self):
+        simple = [dict(ROWS[0], translation="Բարև։", tone="whisper"),
+                  dict(ROWS[1], translation="Ո՞վ է։", tone="neutral")]
+        call = AsyncMock(side_effect=[draft_reply(simple).payload, draft_reply(simple).payload])
+        lines = ec.parse_lines(simple, 5000)
+        result = await gemini.translate(call, lines, "Armenian", b"wav", timing=[1400, 1400])
+        self.assertEqual([c.args[0] for c in call.await_args_list], [gemini.TRANSLATE, gemini.REVIEW])
+        brief = json.loads(call.await_args.args[1]["contents"][0]["parts"][0]["text"].splitlines()[-1])
+        self.assertEqual([row["speaker"] for row in brief], [1, 2])
+        self.assertEqual(brief[0]["draft_beats"], 2)
+        self.assertEqual(gemini.speech_beats("Ուզո՞ւմ ես։"), 3)
+        self.assertLess(brief[0]["target_beats"], brief[1]["target_beats"])
+        self.assertEqual(ec.parse_lines(result, 5000), lines)
+        for broken in ("OK", "Yes", "123"):
+            self.assertTrue(gemini.wrong_script(broken))
+        with self.assertRaises(MediaError):
+            await gemini.translate(AsyncMock(side_effect=[draft_reply(simple).payload,
+                                   draft_reply(simple[:1]).payload]), lines, "Armenian", b"wav")
+
+    def test_join_only_unfinished_uninterrupted_phrases(self):
+        a = ec.Line(1, 100, 1100, "I think", "", "neutral")
+        b = ec.replace(a, start=1200, end=2400, original="we can.")
+        self.assertEqual(ec.join_fragments((a,b)), (ec.replace(a, end=2400, original="I think we can."),))
+        for pair in ((a,ec.replace(b,speaker=2)), (ec.replace(a, original="OK."),b),
+                     (a,ec.replace(b,start=1460)), (a,ec.replace(b,end=8000)),
+                     (a,b,ec.replace(b,speaker=2,start=1800))):
+            self.assertEqual(ec.join_fragments(pair), pair)
+
+    def test_spare_time_stops_before_reply_or_new_vocal(self):
+        p = plan()
+        self.assertEqual(ec.extra_room(p,0), round(.16*ec.RATE))
+        start = p.lines[0].bounds[1]+round(.1*ec.RATE)
+        self.assertEqual(ec.extra_room(ec.replace(p, vocals=((start,start+100),)),0), round(.04*ec.RATE))
+        crowded = ec.replace(p, lines=(p.lines[0], ec.replace(p.lines[1], start=1950)))
+        self.assertEqual(ec.extra_room(crowded,0),0)
+
+    def test_armenian_limits_retiming_and_keeps_entrance(self):
+        rate = ec.RATE
+        with TemporaryDirectory() as tmp:
+            def take(index, seconds, tail=0):
+                raw = ec.mono_wav(signal(seconds)[:,0])
+                return ec.fit(raw,Path(tmp),index,2*rate,((rate,2*rate),),2,"neutral",tail)
+            for i, seconds in enumerate((.51,1.10)):
+                y = take(i,seconds,round(.14*rate))
+                self.assertFalse(y[:rate].any())
+                self.assertAlmostEqual(len(y)/rate,1+seconds,places=3)
+            self.assertLessEqual(len(take(2,1.21)),2*rate)
+            with self.assertRaises(MediaError):
+                take(3,1.85)
+
+    def test_tighten_silence_without_touching_words(self):
+        a,b = signal(.5),signal(.5,240)
+        raw = np.concatenate([a, np.zeros_like(a), b])
+        y = soundtrack.trim_long_pauses(raw, ec.RATE//4)
+        self.assertEqual(len(y),len(raw)-ec.RATE//4)
+        np.testing.assert_array_equal(y[:len(a)],a)
+        np.testing.assert_array_equal(y[-len(b):],b)
+        very_long = soundtrack.trim_long_pauses(raw, ec.RATE*2)
+        self.assertGreaterEqual(len(very_long)-len(a)-len(b),round(.16*ec.RATE))
+        self.assertIs(soundtrack.trim_long_pauses(a,1000),a)
+
+    def test_whisper_stays_quieter_and_pause_does_not_raise_gain(self):
+        quiet, normal = signal(.6), signal(.6)
+        with_pause = np.concatenate((normal,np.zeros_like(normal)))
+        for x, tone in ((quiet,"whisper"),(normal,"neutral"),(with_pause,"neutral")):
+            soundtrack.balance_take(x, tone)
+        self.assertLess(np.max(quiet), .8*np.max(normal))
+        np.testing.assert_allclose(normal, with_pause[:len(normal)], atol=1e-6)
+
     def test_separation_bounds_peak_batch_and_crossfades_without_drift(self):
         def process(sample_rate, samples):
             self.assertTrue(4*sample_rate <= samples.shape[1] <= 256000)

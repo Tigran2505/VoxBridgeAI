@@ -19,7 +19,7 @@ import checkpoints
 import gemini
 import eco_config
 import eco_model
-from soundtrack import clean_bed, mix_dialogue
+from soundtrack import balance_take, clean_bed, mix_dialogue, trim_long_pauses
 from media import MAX_SECONDS, SHORT_SECONDS, MediaError, ffmpeg, render
 from stems import RATE, read_pcm, save_pcm
 
@@ -214,6 +214,22 @@ async def post(client, endpoint, provider, cap, **options):
         raise checkpoints.Uncertain(f"{provider} · կապի սխալ։ Ստուգիր հաշիվը նոր հարցումից առաջ։") from err
 
 
+def join_fragments(lines):
+    """Join a single unfinished phrase split across adjacent transcription parts."""
+    result = []
+    for line in lines:
+        prev = result[-1] if result else None
+        if (prev and line.speaker == prev.speaker and 0 <= line.start-prev.end <= 160
+                and line.end-prev.start <= 6500 and len(prev.original)+len(line.original) < 480
+                and not prev.original.endswith((".", "!", "?", "։", "…", "。", "։»", "—"))
+                and not any(other.speaker != line.speaker and other.start < line.end
+                            and other.end > prev.start for other in lines)):
+            result[-1] = replace(prev, end=line.end, original=prev.original + " " + line.original)
+        else:
+            result.append(line)
+    return tuple(result)
+
+
 async def analyze(client, key, audio, language, duration_ms, *, journal=None, prefix="", stage=None,
                   speech=None):
     async def call(url, body):
@@ -230,6 +246,8 @@ async def analyze(client, key, audio, language, duration_ms, *, journal=None, pr
     # Validate the clock before spending anything on translation. Temporary
     # placeholders never enter a provider payload or Fish's actual text budget.
     clock = parse_lines([dict(row, translation="x", tone="neutral") for row in rows], duration_ms)
+    if language == "hy":
+        clock = join_fragments(clock)
     timing = None
     if speech is not None:
         timing = []
@@ -460,7 +478,21 @@ def place_pause(voice, windows, room):
     return np.concatenate((voice[:cut], np.zeros((gap, 2), dtype=voice.dtype), voice[cut:]))
 
 
-def fit(raw, folder, index, samples, windows=(), words=2):
+def extra_room(plan, index):
+    """Use at most 160 ms after a line, leaving a gap before any reply."""
+    line = plan.lines[index]
+    end = line.bounds[1]
+    limit = min(len(plan.bed), end + round(.16*RATE))
+    for other in plan.lines:
+        if other.end > line.end or (other is not line and other.end == line.end):
+            limit = min(limit, other.bounds[0]-round(.06*RATE))
+    for start, _ in plan.vocals:
+        if start >= end:
+            limit = min(limit, start-round(.06*RATE))
+    return max(0, limit-end)
+
+
+def fit(raw, folder, index, samples, windows=(), words=2, armenian_tone=None, tail=0):
     """Trim quiet edges, change tempo without changing pitch, then fade edges."""
     source = folder / f"voice-{index}.wav"
     decoded = folder / f"decoded-{index}.wav"
@@ -481,16 +513,29 @@ def fit(raw, folder, index, samples, windows=(), words=2):
         # phrases. Keep it intact on the most prominent speech interval.
         windows = (max(windows, key=lambda ab: ab[1]-ab[0]),)
     target = sum(b-a for a,b in windows)
-    delay = min(windows[0][0], max(0, samples-round(len(voice)/1.65)))
-    available = samples-delay
-    factor = max(len(voice)/available, min(1.65, len(voice)/target))
+    if armenian_tone is not None:
+        # Keep the actor's onset. Use only a little trailing space even when
+        # the recognizer includes a long silence. Never stretch a short reply.
+        delay = windows[0][0]
+        available = min(samples+tail, windows[-1][1]+round(.16*RATE))-delay
+        if available <= 0:
+            raise MediaError("Խոսքի համար ժամանակ չի մնացել։")
+        if len(windows) == 1:
+            voice = trim_long_pauses(voice, len(voice)-available)
+        factor = max(1., len(voice)/available)
+        if factor > 1.35:
+            raise MediaError(f"Տող {index+1}․ հայերեն խոսքը պետք է ավելի կարճ ձևակերպել։")
+    else:
+        delay = min(windows[0][0], max(0, samples-round(len(voice)/1.65)))
+        available = samples-delay
+        factor = max(len(voice)/available, min(1.65, len(voice)/target))
     if factor > 2.4:
         raise MediaError("Թարգմանությունն այս հատվածի համար չափազանց երկար է։")
     if factor > 1 or factor < .98:
         clean = folder / f"clean-{index}.wav"
         adjusted = folder / f"fit-{index}.wav"
         save_pcm(clean, voice)
-        tempo = max(.81, factor*1.005)
+        tempo = min(1.35, factor*1.005) if armenian_tone is not None else max(.81, factor*1.005)
         filters = (f"atempo={tempo:.6f}" if tempo <= 2 else
                    f"atempo={tempo**.5:.6f},atempo={tempo**.5:.6f}")
         ffmpeg("-protocol_whitelist", "file", "-f", "wav", "-i", clean,
@@ -505,7 +550,10 @@ def fit(raw, folder, index, samples, windows=(), words=2):
                                  for ch in voice.T]).astype(np.float32)
     if not len(voice) or np.max(np.abs(voice)) < .0007:
         raise MediaError("Ձայնի հարմարեցումից հետո տողը դատարկ էր։")
-    voice *= min(8, .115 / max(.001, float(np.sqrt(np.mean(voice**2)))))
+    if armenian_tone is not None:
+        balance_take(voice, armenian_tone)
+    else:
+        voice *= min(8, .115 / max(.001, float(np.sqrt(np.mean(voice**2)))))
     ramp = np.linspace(0, 1, min(300, len(voice)//2), dtype=np.float32)[:, None]
     if len(ramp):
         voice[:len(ramp)] *= ramp
@@ -593,8 +641,9 @@ async def generate(src, plan, keys, *, pcm_only=False, journal=None, prefix="", 
             start, end = line.bounds
             end = min(end, len(tracks))
             windows = plan.windows[i] if plan.windows else ()
+            options = (line.tone, extra_room(plan, i)) if plan.language == "hy" else ()
             voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start, windows,
-                                            len(line.translation.split()))
+                                            len(line.translation.split()), *options)
             done += 1
             if stage:
                 await stage(.38 + .56 * done / len(plan.lines), "Ձայնավորում եմ")
