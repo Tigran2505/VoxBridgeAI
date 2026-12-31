@@ -239,6 +239,41 @@ async def render_order(src, duration_ms, language, keys, progress, *, journal=No
             await asyncio.sleep(1)
 
 
+def prepare_tracks(src, offset, next_span, part, journal):
+    """Only local work. Never pre-submit audio to Gemini or Fish."""
+    start, length = next_span
+    prefix = f"{part}/{start}"
+    if journal.get(prefix) is not None or journal.get(prefix+"/tracks") is not None:
+        return
+    with TemporaryDirectory(dir=src.parent) as temp:
+        wav = Path(temp)/"voice.wav"
+        if cut(src, wav, offset+start, length):
+            economy.separated_tracks(wav, journal, prefix)
+
+
+async def dub_section(src, wav, plan, keys, journal, prefix, phase, offset, next_span, part):
+    # A single speculative CPU job per order, only on the server by default.
+    # The journal preserves exact samples and the next section still validates
+    # the source. A failed prefetch falls back to the ordinary sequential path.
+    ahead = None
+    enabled = os.getenv("VOX_PREFETCH", os.getenv("VOX_SUPERVISED", "0")) == "1"
+    if journal is not None and next_span and enabled:
+        ahead = asyncio.create_task(asyncio.to_thread(
+            prepare_tracks, src, offset, next_span, part, journal))
+    try:
+        return await economy.generate(wav, plan, keys, pcm_only=True, journal=journal,
+                                      prefix=prefix, stage=phase)
+    finally:
+        if ahead is not None:
+            # Finish the file writer before retrying or discarding this order.
+            drain = asyncio.gather(ahead, return_exceptions=True)
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                await drain
+                raise
+
+
 async def render_parts(src, duration_ms, language, keys, progress, journal, stage):
     video = src.suffix == ".mp4"
     pieces = list(spans(duration_ms, VIDEO_PART_MS if video else AUDIO_PART_MS))
@@ -267,7 +302,8 @@ async def render_parts(src, duration_ms, language, keys, progress, journal, stag
             audio = Path(tmp) / "track.wav"
             with wave.open(str(audio), "wb") as track:
                 track.setparams((2, 2, RATE, 0, "NONE", "not compressed"))
-                for start, size in spans(length, ANALYSIS_MS):
+                sections = list(spans(length, ANALYSIS_MS))
+                for section_index, (start, size) in enumerate(sections):
                     prefix = f"{part}/{start}"
                     at = offset + start
 
@@ -293,9 +329,9 @@ async def render_parts(src, duration_ms, language, keys, progress, journal, stag
                                 except economy.NoSpeech:
                                     pass
                                 else:
-                                    result = await economy.generate(
-                                        wav, plan, keys, pcm_only=True, journal=journal,
-                                        prefix=prefix, stage=phase)
+                                    following = sections[section_index+1] if section_index+1 < len(sections) else None
+                                    result = await dub_section(src, wav, plan, keys, journal, prefix,
+                                                               phase, offset, following, part)
                                     dubbed = part_spoken = True
                                     del plan
                             if journal:

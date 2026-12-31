@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_UP
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -252,20 +253,62 @@ def mono_wav(samples):
     return f.getvalue()
 
 
-def references(lines, speech, *, allow_narrator=False):
+def active_span(samples):
+    """Locate sustained sound in 10 ms windows, ignoring isolated clicks."""
+    block = RATE // 100
+    mono = samples.mean(axis=1) if samples.ndim == 2 else samples
+    levels = np.sqrt(np.add.reduceat(mono**2, np.arange(0, len(mono), block))/block)
+    if len(levels) < 3:
+        return 0, 0
+    threshold = max(.0007, float(np.percentile(levels, 90)) * .055)
+    audible = np.flatnonzero(np.convolve((levels >= threshold).astype(int),
+                                         [1, 1, 1], mode="same") >= 2)
+    if not len(audible):
+        return 0, 0
+    return max(0, int(audible[0]-1)*block), min(len(samples), int(audible[-1]+2)*block)
+
+
+def align_lines(lines, speech):
+    """Tighten recognizer padding inside each slot without moving a word into another slot."""
+    aligned = []
+    for line in lines:
+        start, end = line.bounds
+        first, last = active_span(speech[start:end])
+        a = line.start + round(first * 1000 / RATE)
+        b = line.start + round(last * 1000 / RATE)
+        if b-a >= max(MIN_TURN_MS, (line.end-line.start)*.55):
+            # Ignore tiny offsets and retain a small margin for quiet consonants.
+            a = min(line.start+320, a-20) if a-line.start >= 60 else line.start
+            b = max(line.end-320, b+20) if line.end-b >= 60 else line.end
+            line = replace(line, start=a, end=b)
+        aligned.append(line)
+    return tuple(aligned)
+
+
+def references(lines, speech, *, allow_narrator=False, bed=None):
     """Exclude overlapping turns so the reference belongs to just one speaker."""
     voices = {}
     for speaker in sorted({line.speaker for line in lines}):
         clean = [x for x in lines if x.speaker == speaker and not any(
             y.speaker != speaker and x.start < y.end and y.start < x.end for y in lines)]
         samples, words, n = [], [], 0
-        for line in sorted(clean, key=lambda x: x.start - x.end):
+        candidates = []
+        for line in clean:
             a, b = line.bounds
-            audio = speech[a:b].mean(axis=1)
+            raw = speech[a:b].mean(axis=1)
+            left, right = active_span(raw)
+            audio = raw[left:right]
             if len(audio) < RATE * .4 or np.mean(audio**2) < .000001:
                 continue
+            rms = float(np.sqrt(np.mean(audio**2)))
+            noise = float(np.sqrt(np.mean(bed[a+left:a+right]**2))) if bed is not None else 0
+            # Prefer fluent, isolated speech over a long line buried in music.
+            quality = min(len(audio)/RATE, 5) * rms / (rms + .007 + noise)
+            candidates.append((quality, line, audio, rms))
+        for _, line, audio, rms in sorted(candidates, key=lambda x: -x[0]):
             if n and n + len(audio) > 16 * RATE:
                 continue
+            audio = audio * min(6, .13/rms)
             samples.extend([audio, np.zeros(RATE // 10, dtype=np.float32)])
             words.append(line.original)
             n += len(audio)
@@ -322,13 +365,21 @@ async def plan_audio(wav, language, keys, before_request, *, allow_narrator=Fals
     audio = mono_wav(speech.mean(axis=1))
     async with client() as session:
         await before_request()
-        lines = await analyze(session, keys.gemini, audio, language, round(len(speech)*1000/RATE),
-                              journal=journal, prefix=prefix, stage=stage)
-    refs = references(lines, speech, allow_narrator=allow_narrator)
+        try:
+            lines = await analyze(session, keys.gemini, audio, language, round(len(speech)*1000/RATE),
+                                  journal=journal, prefix=prefix, stage=stage)
+        except NoSpeech:
+            # A non-silent vocal stem with no recognized words must not leak
+            # the unmodified English mix into the finished film.
+            if allow_narrator:
+                save_pcm(wav, bed)
+            raise
+    lines = align_lines(lines, speech)
+    refs = references(lines, speech, allow_narrator=allow_narrator, bed=bed)
     return Plan(lines, language, refs, bed, keys.model, keys.version())
 
 
-def fit(raw, folder, index, samples, spare=0):
+def fit(raw, folder, index, samples):
     """Trim quiet edges, change tempo without changing pitch, then fade edges."""
     source = folder / f"voice-{index}.wav"
     decoded = folder / f"decoded-{index}.wav"
@@ -336,44 +387,50 @@ def fit(raw, folder, index, samples, spare=0):
     ffmpeg("-protocol_whitelist", "file", "-f", "wav", "-i", source,
            "-map", "0:a:0", "-t", 36, "-ar", RATE, "-ac", 2, "-c:a", "pcm_s16le", decoded)
     voice = read_pcm(decoded)
-    active = np.flatnonzero(np.abs(voice).max(axis=1) > .005)
-    if not len(active):
+    first, last = active_span(voice)
+    if last <= first:
         raise MediaError("Ձայնային տողը դատարկ էր։")
-    voice = voice[max(0, active[0]-500):active[-1]+1200]
-    # Use a little unoccupied time before accelerating a short translation.
-    samples += min(spare, max(0, len(voice) - samples))
+    voice = voice[first:last]
     factor = len(voice)/samples
     if factor > 1.85:
         raise MediaError("Թարգմանությունն այս հատվածի համար չափազանց երկար է։")
-    if factor > 1 or factor < .95:
+    if factor > 1 or factor < .98:
         clean = folder / f"clean-{index}.wav"
         adjusted = folder / f"fit-{index}.wav"
         save_pcm(clean, voice)
         ffmpeg("-protocol_whitelist", "file", "-f", "wav", "-i", clean,
-               "-af", f"atempo={max(.86, factor*1.015):.6f}", "-c:a", "pcm_s16le", adjusted)
+               "-af", f"atempo={max(.70, factor*1.005):.6f}", "-c:a", "pcm_s16le", adjusted)
         voice = read_pcm(adjusted)
     if len(voice) > samples + RATE * .05:
         raise MediaError("Ձայնը չտեղավորվեց նախատեսված ժամանակում։")
     voice = voice[:samples]
+    if not len(voice) or np.max(np.abs(voice)) < .0007:
+        raise MediaError("Ձայնի հարմարեցումից հետո տողը դատարկ էր։")
     voice *= min(8, .115 / max(.001, float(np.sqrt(np.mean(voice**2)))))
     ramp = np.linspace(0, 1, min(300, len(voice)//2), dtype=np.float32)[:, None]
     if len(ramp):
         voice[:len(ramp)] *= ramp
         voice[-len(ramp):] *= ramp[::-1]
-    return voice
+    # For exceptionally short replies share the unavoidable gap across both
+    # ends of the slot instead of playing the whole phrase too early.
+    delay = max(0, samples-len(voice))//2
+    return np.pad(voice, ((delay, 0), (0, 0))) if delay else voice
 
 
 def duck_background(plan):
-    # Soften separation bleed under dialogue, with continuous attack and release.
-    # Overlaps share the same gain reduction rather than ducking twice.
+    # Suppress residual dialogue BEFORE the first syllable and through its tail.
+    # The original full-gain ramp inside a line made its edges audible.
     gain = np.full(len(plan.bed), .87, dtype=np.float32)
     for line in plan.lines:
         a, b = line.bounds
+        a = max(0, a - round(.12*RATE))
+        b += round(.18*RATE)
         b = min(b, len(gain))
-        n = min(int(RATE * .08), (b-a)//2)
-        envelope = np.full(b-a, .45, dtype=np.float32)
-        envelope[:n] = np.linspace(.87, .45, n)
-        envelope[-n:] = envelope[:n][::-1]
+        n = min(int(RATE * .075), (b-a)//2)
+        envelope = np.full(b-a, .045, dtype=np.float32)
+        envelope[:n] = np.linspace(.87, .045, n) if a else .045
+        if b < len(gain):
+            envelope[-n:] = np.linspace(.045, .87, n)
         np.minimum(gain[a:b], envelope, out=gain[a:b])
     return plan.bed * gain[:, None]
 
@@ -393,24 +450,48 @@ def finish_mix(src, plan, tracks):
     return render(src, flac, plan.language)
 
 
+def fish_parallelism():
+    """The bot has one order worker. Keep simultaneous requests bounded."""
+    try:
+        return min(4, max(1, int(os.getenv("FISH_CONCURRENCY", "3"))))
+    except ValueError:
+        return 3
+
+
 async def generate(src, plan, keys, *, pcm_only=False, journal=None, prefix="", stage=None):
     if not keys.ready or keys.version() != plan.version or keys.model != plan.model:
         raise MediaError("Կարգավորումները փոխվել են։ Նորից ստուգիր գինը։")
     tracks = np.zeros_like(plan.bed)
     async with client() as session:
-        # Fish renders lines sequentially. This budget is separate from Telegram delivery.
+        # Keep the original line IDs, even when responses arrive out of order.
+        # Drain each small group before raising an error. A sibling might already
+        # have been billed and needs to finish writing its own checkpoint.
+        width = fish_parallelism()
+        done = 0
+
+        async def render_line(i):
+            nonlocal done
+            line = plan.lines[i]
+            raw = await say(session, keys, plan, line, journal=journal, step=f"{prefix}/fish-{i}")
+            start, end = line.bounds
+            end = min(end, len(tracks))
+            voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start)
+            done += 1
+            if stage:
+                await stage(.38 + .56 * done / len(plan.lines), "Ձայնավորում եմ")
+            print(f"Fish Audio: segment {done}/{len(plan.lines)} ready")
+            return start, voice
+
         async with asyncio.timeout(1800 if len(plan.bed) <= SHORT_SECONDS * RATE else 3600):
-            for i, line in enumerate(plan.lines):
-                if stage:
-                    await stage(.38 + .56 * i / len(plan.lines), "Ձայնավորում եմ")
-                raw = await say(session, keys, plan, line, journal=journal, step=f"{prefix}/fish-{i}")
-                start, end = line.bounds
-                end = min(end, len(tracks))
-                next_start = plan.lines[i+1].bounds[0] if i+1 < len(plan.lines) else len(tracks)
-                spare = max(0, min(next_start-end, len(tracks)-end, RATE//2)) if pcm_only else 0
-                if spare and any(prev.bounds[1] > end for prev in plan.lines[:i]):
-                    spare = 0
-                voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start, spare)
-                tracks[start:start+len(voice)] += voice
-                print(f"Fish Audio: segment {i + 1}/{len(plan.lines)} ready")
+            if stage:
+                await stage(.38, "Ձայնավորում եմ")
+            for base in range(0, len(plan.lines), width):
+                jobs = (render_line(i) for i in range(base, min(base+width, len(plan.lines))))
+                results = await asyncio.gather(*jobs, return_exceptions=True)
+                errors = [x for x in results if isinstance(x, BaseException)]
+                if errors:
+                    raise next((e for e in errors if isinstance(e, (checkpoints.Uncertain,
+                                                                   asyncio.CancelledError))), errors[0])
+                for start, voice in results:
+                    tracks[start:start+len(voice)] += voice
     return await asyncio.to_thread(mix_voice if pcm_only else finish_mix, src, plan, tracks)

@@ -36,7 +36,10 @@ def exclusive(folder):
 
 def healthy(path=PULSE):
     try:
-        return 0 <= time.time() - path.stat().st_mtime <= MAX_AGE
+        # Read the file first. A concurrent touch or Windows timestamp
+        # rounding can put a fresh pulse a fraction of a second ahead.
+        stamp = path.stat().st_mtime
+        return -1 <= time.time() - stamp <= MAX_AGE
     except OSError:
         return False
 

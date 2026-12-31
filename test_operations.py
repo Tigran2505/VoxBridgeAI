@@ -42,6 +42,12 @@ class Host(unittest.TestCase):
         self.assertFalse(operations.healthy(path))
         monitor.poll_ok()
         self.assertTrue(operations.healthy(path))
+        now = time.time()
+        with patch("operations.time.time", return_value=now):
+            os.utime(path, (now+.01, now+.01))
+            self.assertTrue(operations.healthy(path))
+            os.utime(path, (now+10, now+10))
+            self.assertFalse(operations.healthy(path))
         past = time.time() - operations.MAX_AGE - 1
         os.utime(path, (past, past))
         self.assertFalse(operations.healthy(path))

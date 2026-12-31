@@ -145,6 +145,7 @@ class Recovery(IsolatedAsyncioTestCase):
         b.capture(OID, 7, "XTR", 12, "one-receipt")
         return b.next()
 
+    @patch.dict("os.environ", FISH_CONCURRENCY="1")
     async def test_kill_after_first_fish_line_resume_real_ffmpeg_without_any_rebill(self):
         ffmpeg("-f", "lavfi", "-i", "testsrc2=s=144x96:r=18:d=5", "-f", "lavfi", "-i",
                "sine=duration=5", "-c:v", "libx264", "-c:a", "aac", self.src)

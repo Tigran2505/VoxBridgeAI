@@ -142,7 +142,7 @@ class API(unittest.IsolatedAsyncioTestCase):
             result=ec.read_pcm(folder/"mix.wav")
             self.assertEqual(len(result),5*ec.RATE)
             bed = ec.duck_background(p)
-            self.assertAlmostEqual(float(np.std(bed[:ec.RATE])/np.std(p.bed[:ec.RATE])),.47,delta=.04)
+            self.assertAlmostEqual(float(np.std(bed[:ec.RATE])/np.std(p.bed[:ec.RATE])),.045,delta=.003)
             voices=result-bed
             for line in p.lines:
                 a,b=line.bounds
