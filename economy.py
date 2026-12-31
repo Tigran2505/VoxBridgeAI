@@ -60,6 +60,7 @@ class Plan:
     bed: np.ndarray = field(repr=False)
     model: str
     version: str = field(repr=False)
+    windows: tuple = field(default=(), repr=False)
 
     @property
     def byte_count(self):
@@ -376,10 +377,58 @@ async def plan_audio(wav, language, keys, before_request, *, allow_narrator=Fals
             raise
     lines = align_lines(lines, speech)
     refs = references(lines, speech, allow_narrator=allow_narrator, bed=bed)
-    return Plan(lines, language, refs, bed, keys.model, keys.version())
+    windows = tuple(speech_windows(speech[slice(*line.bounds)]) for line in lines)
+    return Plan(lines, language, refs, bed, keys.model, keys.version(), windows)
 
 
-def fit(raw, folder, index, samples):
+def speech_windows(audio):
+    """Find speech on either side of the largest pause within one recognizer turn."""
+    block = RATE // 50
+    if len(audio) < 4*block:
+        return ()
+    mono = audio.mean(axis=1)
+    rms = np.sqrt(np.add.reduceat(mono**2, np.arange(0, len(mono), block))/block)
+    gate = max(.002, float(np.percentile(rms, 98)) * .08)
+    active = np.flatnonzero(np.convolve((rms >= gate).astype(int), [1]*5, mode="same") >= 3)
+    runs = [run for run in np.split(active, np.flatnonzero(np.diff(active) > 28)+1)
+            if len(run) >= 4]
+    if not runs:
+        return ()
+    start = max(0, int(runs[0][0]-2)*block)
+    end = min(len(audio), int(runs[-1][-1]+4)*block)
+    if len(runs) == 1:
+        return ((start, end),)
+    left, right = max(zip(runs, runs[1:]), key=lambda pair: pair[1][0]-pair[0][-1])
+    return ((start, int(left[-1]+4)*block), (int(right[0]-2)*block, end))
+
+
+def place_pause(voice, windows, room):
+    """Split at a quiet syllable boundary, or leave continuous speech intact."""
+    if len(windows) != 2 or room < RATE*.12 or len(voice) < RATE*.4:
+        return voice
+    (a, b), (c, d) = windows
+    block = RATE // 100
+    strength = np.add.reduceat(voice.mean(axis=1)**2, np.arange(0, len(voice), block))
+    target = len(strength)*(b-a)/(b-a+d-c)
+    offsets = np.arange(len(strength))
+    choices = offsets[(np.abs(offsets-target) <= .18*len(strength)) &
+                      (offsets >= 7) & (offsets < len(strength)-7)]
+    if not len(choices):
+        return voice
+    pos = min(choices, key=lambda i: strength[i] + strength.mean()*abs(i-target)/len(strength))
+    if strength[pos] > strength.mean()*.20:
+        return voice
+    cut = int(pos)*block + block//2
+    gap = min(room, c-b, c-a-cut)
+    if gap <= 0:
+        return voice
+    fade = np.linspace(0, 1, block//2, dtype=np.float32)[:, None]
+    voice[cut-len(fade):cut] *= fade[::-1]
+    voice[cut:cut+len(fade)] *= fade
+    return np.concatenate((voice[:cut], np.zeros((gap, 2), dtype=voice.dtype), voice[cut:]))
+
+
+def fit(raw, folder, index, samples, windows=()):
     """Trim quiet edges, change tempo without changing pitch, then fade edges."""
     source = folder / f"voice-{index}.wav"
     decoded = folder / f"decoded-{index}.wav"
@@ -391,19 +440,33 @@ def fit(raw, folder, index, samples):
     if last <= first:
         raise MediaError("Ձայնային տողը դատարկ էր։")
     voice = voice[first:last]
-    factor = len(voice)/samples
-    if factor > 1.85:
+    # Word timestamps sometimes include several seconds of the following silence.
+    # Use that space only when necessary, and never shift a reply to its middle.
+    if not windows:
+        windows = ((0, samples),)
+    target = sum(b-a for a,b in windows)
+    delay = min(windows[0][0], max(0, samples-round(len(voice)/1.65)))
+    available = samples-delay
+    factor = max(len(voice)/available, min(1.65, len(voice)/target))
+    if factor > 2.4:
         raise MediaError("Թարգմանությունն այս հատվածի համար չափազանց երկար է։")
     if factor > 1 or factor < .98:
         clean = folder / f"clean-{index}.wav"
         adjusted = folder / f"fit-{index}.wav"
         save_pcm(clean, voice)
+        tempo = max(.76, factor*1.005)
+        filters = (f"atempo={tempo:.6f}" if tempo <= 2 else
+                   f"atempo={tempo**.5:.6f},atempo={tempo**.5:.6f}")
         ffmpeg("-protocol_whitelist", "file", "-f", "wav", "-i", clean,
-               "-af", f"atempo={max(.70, factor*1.005):.6f}", "-c:a", "pcm_s16le", adjusted)
+               "-af", filters, "-c:a", "pcm_s16le", adjusted)
         voice = read_pcm(adjusted)
-    if len(voice) > samples + RATE * .05:
+    if len(voice) > available + RATE * .05:
         raise MediaError("Ձայնը չտեղավորվեց նախատեսված ժամանակում։")
-    voice = voice[:samples]
+    if len(voice) > available:
+        # Compensate for atempo's frame rounding without cutting the final consonant.
+        positions = np.linspace(0, len(voice)-1, available)
+        voice = np.column_stack([np.interp(positions, np.arange(len(voice)), ch)
+                                 for ch in voice.T]).astype(np.float32)
     if not len(voice) or np.max(np.abs(voice)) < .0007:
         raise MediaError("Ձայնի հարմարեցումից հետո տողը դատարկ էր։")
     voice *= min(8, .115 / max(.001, float(np.sqrt(np.mean(voice**2)))))
@@ -411,9 +474,7 @@ def fit(raw, folder, index, samples):
     if len(ramp):
         voice[:len(ramp)] *= ramp
         voice[-len(ramp):] *= ramp[::-1]
-    # For exceptionally short replies share the unavoidable gap across both
-    # ends of the slot instead of playing the whole phrase too early.
-    delay = max(0, samples-len(voice))//2
+    voice = place_pause(voice, windows, available-len(voice))
     return np.pad(voice, ((delay, 0), (0, 0))) if delay else voice
 
 
@@ -475,7 +536,8 @@ async def generate(src, plan, keys, *, pcm_only=False, journal=None, prefix="", 
             raw = await say(session, keys, plan, line, journal=journal, step=f"{prefix}/fish-{i}")
             start, end = line.bounds
             end = min(end, len(tracks))
-            voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start)
+            windows = plan.windows[i] if plan.windows else ()
+            voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start, windows)
             done += 1
             if stage:
                 await stage(.38 + .56 * done / len(plan.lines), "Ձայնավորում եմ")

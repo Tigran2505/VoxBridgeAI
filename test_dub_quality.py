@@ -112,6 +112,38 @@ class Parallel(unittest.IsolatedAsyncioTestCase):
 
 
 class Dialogue(unittest.IsolatedAsyncioTestCase):
+    def test_short_word_not_centered_in_seven_seconds_of_silence(self):
+        audio = signal(7.48)
+        audio[ec.RATE//2:] = 0
+        windows = ec.speech_windows(audio)
+        self.assertEqual(len(windows), 1)
+        with TemporaryDirectory() as tmp:
+            out = ec.fit(ec.mono_wav(signal(.46)[:, 0]), Path(tmp), 0, len(audio), windows)
+        start, end = ec.active_span(out)
+        self.assertLess(start, .04*ec.RATE)
+        self.assertTrue(.4*ec.RATE < end < .7*ec.RATE)
+
+    def test_dense_reply_keeps_last_syllable_inside_slot(self):
+        with TemporaryDirectory() as tmp:
+            for i, seconds in enumerate((1.95, 2.15)):
+                raw = ec.mono_wav(signal(seconds)[:, 0])
+                out = ec.fit(raw, Path(tmp), i, ec.RATE)
+                self.assertLessEqual(len(out), ec.RATE)
+                self.assertGreater(ec.active_span(out)[1], .9*ec.RATE)
+
+    def test_original_pause_at_a_quiet_boundary(self):
+        audio = signal(4)
+        audio[ec.RATE:3*ec.RATE] = 0
+        windows = ec.speech_windows(audio)
+        self.assertEqual(len(windows), 2)
+        synth = signal(2)
+        synth[ec.RATE-2000:ec.RATE+2000] = 0
+        placed = ec.place_pause(synth, windows, 2*ec.RATE)
+        self.assertTrue(3.7*ec.RATE < len(placed) <= len(audio))
+        self.assertFalse(placed[ec.RATE*2].any())
+        self.assertTrue(placed[-100:].any())
+        self.assertFalse(ec.speech_windows(np.zeros_like(audio)))
+
     async def test_mandatory_armenian_review_short_audio_unchanged_clock(self):
         line = ec.Line(1, 8000, 10000, "How are you?", "", "neutral")
         call = AsyncMock(side_effect=[draft_reply([dict(ROWS[0],translation="How are you?")]).payload,
