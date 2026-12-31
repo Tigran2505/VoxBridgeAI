@@ -74,7 +74,7 @@ def extract(src: Path) -> tuple[Path, float]:
     return wav, seconds
 
 
-def render(src: Path, dub: Path, target: str) -> Path:
+def render(src: Path, dub: Path, target: str, *, keep_original=True) -> Path:
     """Keep the original video bitstream, make the dub the first/default audio."""
     if target not in LANGS:
         raise MediaError("Անհայտ լեզու։")
@@ -85,13 +85,15 @@ def render(src: Path, dub: Path, target: str) -> Path:
                "-c:a", "libmp3lame", "-q:a", 2, out)
     else:
         out = src.with_name(f"DubBot-{target}.mp4")
-        ffmpeg(*source_args(src), *audio, "-map", "0:v:0", "-map", "1:a:0", "-map", "0:a:0",
+        original = ["-map", "0:a:0"] if keep_original else []
+        labels = ["-metadata:s:a:1", "title=Original", "-metadata:s:a:1", "handler_name=Original",
+                  "-disposition:a:1", "0"] if keep_original else []
+        ffmpeg(*source_args(src), *audio, "-map", "0:v:0", "-map", "1:a:0", *original,
                "-map_metadata", "-1", "-map_chapters", "-1", "-t", MAX_SECONDS + 2,
                "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
                "-metadata:s:a:0", f"language={LANGS[target][1]}",
                "-metadata:s:a:0", "title=AI Dub", "-metadata:s:a:0", "handler_name=AI Dub",
-               "-metadata:s:a:1", "title=Original", "-metadata:s:a:1", "handler_name=Original",
-               "-disposition:a:0", "default", "-disposition:a:1", "0", "-movflags", "+faststart", out)
+               "-disposition:a:0", "default", *labels, "-movflags", "+faststart", out)
     if not 100 < out.stat().st_size <= 49_000_000:
         raise MediaError("Արդյունքը դատարկ է կամ չափազանց մեծ։")
     return out

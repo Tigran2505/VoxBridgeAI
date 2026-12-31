@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import AsyncMock, patch
 import wave
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -15,6 +16,8 @@ import checkpoints
 import economy as ec
 import gemini
 import longform
+import stems
+import soundtrack
 from media import MediaError
 from test_economy import KEYS, ROWS, draft_reply, plan, signal, speech_reply
 
@@ -112,6 +115,69 @@ class Parallel(unittest.IsolatedAsyncioTestCase):
 
 
 class Dialogue(unittest.IsolatedAsyncioTestCase):
+    def test_separation_bounds_peak_batch_and_crossfades_without_drift(self):
+        def process(sample_rate, samples):
+            self.assertTrue(4*sample_rate <= samples.shape[1] <= 256000)
+            return SimpleNamespace(sample_rate=sample_rate,
+                                   stems=[SimpleNamespace(data=samples*.6), None])
+        worker = SimpleNamespace(process=process)
+        for seconds in (.1, 5.81, 12):
+            original = signal(seconds)
+            voice, music = stems.split_tracks(worker, original)
+            np.testing.assert_allclose(voice, original*.6, atol=1e-6)
+            np.testing.assert_allclose(voice+music, original, atol=1e-6)
+
+    def test_music_survives_where_dialogue_leaks_into_bed(self):
+        score = signal(2, 220)
+        voice = signal(2, 880)
+        backing = score + voice*.35
+        result = soundtrack.clean_bed(backing, voice, [(0,len(voice))])
+        self.assertEqual(result.shape, backing.shape)
+        self.assertTrue(np.isfinite(result).all())
+        def projection(reference):
+            return abs(float(np.sum(result*reference)/np.sum(reference**2)))
+        self.assertGreater(projection(score), .35)
+        self.assertLess(projection(voice), .02)
+
+    def test_short_word_never_split_over_an_internal_pause(self):
+        voice = signal(1)
+        voice[19000:25000] = 0
+        spans = ((0,ec.RATE//2),(2*ec.RATE,3*ec.RATE))
+        with TemporaryDirectory() as tmp:
+            result = ec.fit(ec.mono_wav(voice[:,0]), Path(tmp), 1, 3*ec.RATE, spans, words=1)
+            self.assertFalse(result[:2*ec.RATE].any())
+            self.assertGreater(ec.active_span(result)[1], 2.8*ec.RATE)
+
+    def test_keep_consonants_together_despite_brief_quiet_dip(self):
+        voice = signal(2)
+        voice[ec.RATE-600:ec.RATE+600] = 0
+        self.assertEqual(len(ec.place_pause(voice, ((0,ec.RATE),(3*ec.RATE,4*ec.RATE)),
+                                             2*ec.RATE)),len(voice))
+
+    def test_mix_keeps_sample_count_bounds_peaks_and_restores_score(self):
+        score = np.full((ec.RATE*2+17,2), .15, np.float32)
+        voice = np.zeros_like(score)
+        voice[ec.RATE] = 2
+        mixed = soundtrack.mix_dialogue(score, voice)
+        self.assertEqual(mixed.shape, score.shape)
+        self.assertLessEqual(np.max(np.abs(mixed)),.921)
+        self.assertGreater(mixed[-1,0], mixed[ec.RATE-100,0])
+        self.assertGreater(mixed[ec.RATE+round(.021*ec.RATE),0],mixed[ec.RATE-1,0])
+        self.assertAlmostEqual(float(mixed[0,0]),float(mixed[-1,0]))
+
+    @patch.dict("os.environ", VOX_BACKGROUND="music")
+    async def test_recognizer_hears_original_but_reference_does_not(self):
+        speech = signal(5)
+        bed = signal(5, 190)
+        stub = AsyncMock(return_value=plan().lines)
+        with patch.object(ec, "separate", return_value=(speech,bed)), \
+                patch.object(ec, "analyze", stub):
+            p = await ec.plan_audio(Path("sample.wav"),"hy",KEYS,AsyncMock(),allow_narrator=True)
+        self.assertTrue(p.separated)
+        self.assertEqual(stub.await_args.args[2], ec.mono_wav(speech.mean(1)*.7+bed.mean(1)*.42))
+        self.assertEqual(p.references, ec.references(p.lines, speech, bed=bed))
+        self.assertIs(ec.duck_background(p), p.bed)
+
     def test_short_word_not_centered_in_seven_seconds_of_silence(self):
         audio = signal(7.48)
         audio[ec.RATE//2:] = 0
@@ -137,7 +203,7 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         windows = ec.speech_windows(audio)
         self.assertEqual(len(windows), 2)
         synth = signal(2)
-        synth[ec.RATE-2000:ec.RATE+2000] = 0
+        synth[ec.RATE-3100:ec.RATE+3100] = 0
         placed = ec.place_pause(synth, windows, 2*ec.RATE)
         self.assertTrue(3.7*ec.RATE < len(placed) <= len(audio))
         self.assertFalse(placed[ec.RATE*2].any())
@@ -193,15 +259,18 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         np.testing.assert_allclose(clean[:ec.RATE], p.bed[:ec.RATE]*.87)
         np.testing.assert_allclose(clean[-ec.RATE:], p.bed[-ec.RATE:]*.87)
 
+    @patch.dict("os.environ", VOX_BACKGROUND="mute")
     async def test_low_average_volume_cannot_restore_original_audio(self):
         speech = signal(3)*.03
         speech[ec.RATE//10:] = 0
-        with TemporaryDirectory() as tmp, patch.object(ec,"separate",return_value=(speech,signal(3,110))):
+        with TemporaryDirectory() as tmp, patch.object(ec,"separate",return_value=(speech,signal(3,110))), \
+                patch.object(ec,"analyze",side_effect=ec.NoSpeech()) as recognize:
             wav=Path(tmp)/"voice.wav"
             ec.save_pcm(wav,signal(3))
             with self.assertRaises(ec.NoSpeech):
                 await ec.plan_audio(wav,"hy",KEYS,AsyncMock(),allow_narrator=True)
             audio = ec.read_pcm(wav)
+            recognize.assert_awaited_once()
             self.assertFalse(audio[:ec.RATE//10].any())
             self.assertTrue(audio[-ec.RATE:].any())
 
@@ -213,6 +282,7 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         ref=ec.references(lines,signal(5),bed=bed)[1]
         self.assertTrue(ref["text"].startswith(lines[0].original))
 
+    @patch.dict("os.environ", VOX_BACKGROUND="mute")
     async def test_unrecognized_vocals_never_restore_full_english_track(self):
         with TemporaryDirectory() as tmp, patch.object(ec,"separate",return_value=(signal(3),signal(3,110))), \
                 patch.object(ec,"analyze",side_effect=ec.NoSpeech()):

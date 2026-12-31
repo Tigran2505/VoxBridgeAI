@@ -12,7 +12,8 @@ TRANSCRIBE = BASE + "gemini-transcribe-1:generateContent"
 TRANSLATE = BASE + "gemini-3.5-flash-lite:generateContent"
 REVIEW = BASE + "gemini-3.8-flash:generateContent"
 MODELS = (TRANSCRIBE, TRANSLATE, REVIEW)
-TONES = ("neutral", "happy", "sad", "angry", "whisper", "excited", "surprised", "serious")
+TONES = ("neutral", "happy", "sad", "angry", "whisper", "excited", "surprised", "serious",
+         "teasing", "warm", "confused", "worried", "urgent", "relieved", "restrained")
 MAX_LINES = 120
 MAX_SPEAKERS = 8
 BAD = "Gemini-ն ամբողջական երկխոսություն չվերադարձրեց։"
@@ -116,13 +117,17 @@ def language_request(rows, language, audio, *, review=False):
         "Use the speaker's audible emotion for tone. Fit the given time slot with short idiomatic phrasing. "
         "Translate the dialogue in context before assigning each line to its original id. "
         "Keep questions, negation, intent, jokes, kinship and formality. Resolve pronouns across turns. "
-        "Read slot_ms as the speaking duration. Match its cadence and pauses without padding, "
+        "Use slot_ms as the estimated speaking time, excluding silence. Preserve audible words "
+        "on both sides of an internal pause. Match cadence and pauses without padding, "
         "summarizing, or moving words to another speaker. No labels, markup or commentary. "
     )
     if language == "Armenian":
         prompt += (
             "Write contemporary spoken Eastern Armenian as heard in Armenia, in Armenian script. "
+            "Write lines an actor would actually say in one breath. Keep the speaker's personality. "
             "Use natural Armenian word order, idioms, and contractions appropriate to the scene. "
+            "Preserve dry humor, gentle sarcasm and the distinction between a name and a title. "
+            "If the source has a dramatic pause, place an ellipsis only between complete words. "
             "Avoid English calques, translationese and needless slang. Maintain consistent դու/դուք "
             "and transliterations. Spell out numbers for speech. For example, translate 'Are you kidding me?' "
             "as 'Կատա՞կ ես անում։' when it expresses disbelief. Match the duration, not the word count. "
@@ -166,8 +171,9 @@ def drafts(raw, ids):
         return {}
 
 
-async def translate(call, lines, language, audio):
-    rows = [dict(id=i, speaker=x.speaker, start_ms=x.start, end_ms=x.end, slot_ms=x.end-x.start,
+async def translate(call, lines, language, audio, *, timing=None):
+    rows = [dict(id=i, speaker=x.speaker, start_ms=x.start, end_ms=x.end,
+                 slot_ms=timing[i] if timing else x.end-x.start,
                  original=x.original)
             for i, x in enumerate(lines)]
     ids = set(range(len(rows)))
@@ -179,8 +185,8 @@ async def translate(call, lines, language, audio):
         overlap = any(j != i and line.start < other.end and other.start < line.end
                       for j, other in enumerate(lines))
         if (not draft or draft["review"] or overlap
-                or (language == "Armenian" and needs_armenian_edit(draft["translation"], line))
-                or len(draft["translation"]) > max(12, (line.end - line.start) * .021)):
+                or (language == "Armenian" and needs_armenian_edit(draft["translation"], line, rows[i]["slot_ms"]))
+                or len(draft["translation"]) > max(12, rows[i]["slot_ms"] * .021)):
             difficult.append(dict(rows[i], draft=draft["translation"] if draft else ""))
     if difficult:
         raw = await call(REVIEW, language_request(difficult, language, audio, review=True))
@@ -199,9 +205,9 @@ def wrong_script(text):
     return len(letters) >= 4 and sum("Ա" <= c <= "ֆ" for c in letters) * 2 < len(letters)
 
 
-def needs_armenian_edit(text, line):
+def needs_armenian_edit(text, line, duration_ms=None):
     # Very short drafts can leave the speaker visibly talking after the dub ends.
-    seconds = (line.end-line.start)/1000
+    seconds = (duration_ms or line.end-line.start)/1000
     letters = sum(c.isalpha() for c in text)
     return (wrong_script(text) or letters > max(10, 16*seconds)
             or (seconds > 2 and len(line.original.split()) >= 5 and letters < 5*seconds))

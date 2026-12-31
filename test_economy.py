@@ -143,13 +143,15 @@ class API(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(result),5*ec.RATE)
             bed = ec.duck_background(p)
             self.assertFalse(bed[:ec.RATE].any())
-            voices=result-bed
+            voices=result-ec.mix_dialogue(bed,np.zeros_like(bed))
             for line in p.lines:
                 a,b=line.bounds
                 self.assertGreater(float(np.std(voices[a:b])), .06)
-            self.assertLess(float(np.abs(voices[int(2.1*ec.RATE):int(2.4*ec.RATE)]).max()),.001)
+            # Leave room for the short stereo reflection after the first line.
+            self.assertLess(float(np.abs(voices[int(2.14*ec.RATE):int(2.4*ec.RATE)]).max()),.001)
             info=ffmpeg("-i",out,"-map","0","-f","null","-").split("Stream mapping:")[0]
-            self.assertEqual(info.count("Audio:"),2)
+            self.assertEqual(info.count("Audio:"),1)
+            self.assertNotIn("Original",info)
             self.assertIn("rus",info)
 
 
@@ -233,7 +235,7 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
         with patch.object(eco_config, "load", return_value=KEYS), \
              patch.object(bot, "materialize"), patch.object(bot, "reserve") as reserve, \
              patch.object(bot, "extract", return_value=(Path("sample.wav"), 22)), \
-             patch.object(ec, "separate", return_value=(signal(22), None)), \
+             patch.object(ec, "separate", return_value=(signal(22), np.zeros((22*ec.RATE,2),np.float32))), \
              patch("aiohttp.ClientSession.post", return_value=speech_reply(rows)) as post, \
              patch.object(ec, "generate") as render:
             await bot.economy_flow(None, msg, job, "analyze", bot.Settings(7, enabled=True), bot.Queue())

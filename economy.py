@@ -19,6 +19,7 @@ import checkpoints
 import gemini
 import eco_config
 import eco_model
+from soundtrack import clean_bed, mix_dialogue
 from media import MAX_SECONDS, SHORT_SECONDS, MediaError, ffmpeg, render
 from stems import RATE, read_pcm, save_pcm
 
@@ -45,7 +46,9 @@ class Line:
 
     @property
     def spoken(self):
-        return ("" if self.tone == "neutral" else f"[{self.tone}] ") + self.translation
+        delivery = {"serious": "serious, understated", "warm": "warmly, conversational",
+                    "teasing": "gently teasing", "whisper": "soft whisper"}.get(self.tone, self.tone)
+        return ("" if self.tone == "neutral" else f"[{delivery}] ") + self.translation
 
     @property
     def bounds(self):
@@ -62,6 +65,7 @@ class Plan:
     version: str = field(repr=False)
     windows: tuple = field(default=(), repr=False)
     vocals: tuple = field(default=(), repr=False)
+    separated: bool = False
 
     @property
     def byte_count(self):
@@ -210,7 +214,8 @@ async def post(client, endpoint, provider, cap, **options):
         raise checkpoints.Uncertain(f"{provider} · կապի սխալ։ Ստուգիր հաշիվը նոր հարցումից առաջ։") from err
 
 
-async def analyze(client, key, audio, language, duration_ms, *, journal=None, prefix="", stage=None):
+async def analyze(client, key, audio, language, duration_ms, *, journal=None, prefix="", stage=None,
+                  speech=None):
     async def call(url, body):
         if stage:
             fraction, label = {gemini.TRANSCRIBE: (.12, "Ճանաչում եմ խոսքը"),
@@ -225,7 +230,18 @@ async def analyze(client, key, audio, language, duration_ms, *, journal=None, pr
     # Validate the clock before spending anything on translation. Temporary
     # placeholders never enter a provider payload or Fish's actual text budget.
     clock = parse_lines([dict(row, translation="x", tone="neutral") for row in rows], duration_ms)
-    translated = await gemini.translate(call, clock, LANG[language], audio)
+    timing = None
+    if speech is not None:
+        timing = []
+        for line in clock:
+            windows = speech_windows(speech[slice(*line.bounds)])
+            length = line.end-line.start
+            heard = round(1000*sum(b-a for a,b in windows)/RATE)
+            # A separator may lose a whisper. Never infer an impossibly short
+            # utterance from a weak stem or let a long trailing pause inflate it.
+            estimate = max(heard, min(length, len(line.original.split())*260), 350)
+            timing.append(min(length, estimate) if heard else length)
+    translated = await gemini.translate(call, clock, LANG[language], audio, timing=timing)
     return parse_lines(translated, duration_ms)
 
 
@@ -300,6 +316,13 @@ def references(lines, speech, *, allow_narrator=False, bed=None):
             raw = speech[a:b].mean(axis=1)
             left, right = active_span(raw)
             audio = raw[left:right]
+            spans = speech_windows(speech[a:b])
+            if spans:
+                # Do not teach the synthesizer the silence after a short reply.
+                audio = raw[spans[0][0]:spans[-1][1]]
+                if len(spans) == 2:
+                    (p,q), (r,s) = spans
+                    audio = np.concatenate((raw[p:q], np.zeros(RATE//6, np.float32), raw[r:s]))
             if len(audio) < RATE * .4 or np.mean(audio**2) < .000001:
                 continue
             rms = float(np.sqrt(np.mean(audio**2)))
@@ -363,26 +386,30 @@ def separated_tracks(wav, journal, prefix):
 async def plan_audio(wav, language, keys, before_request, *, allow_narrator=False, journal=None, prefix="", stage=None):
     speech, bed = await asyncio.to_thread(separated_tracks, wav, journal, prefix)
     vocals = vocal_intervals(speech)
-    if np.mean(speech**2) < .000001:
+    if np.mean(speech**2) < .000001 and (not allow_narrator or np.mean(bed**2) < .000001):
         if allow_narrator:
             save_pcm(wav, mute_dialogue(bed, vocals))
         raise NoSpeech("Խոսքը չափազանց թույլ է։ Փորձիր ավելի հստակ ձայնով հատված։")
-    audio = mono_wav(speech.mean(axis=1))
+    # Keep the full source available to the recognizer even when the separator
+    # assigns an entire sentence to music. Never use that blend as a voice sample.
+    audio = mono_wav(speech.mean(axis=1)*.7 + bed.mean(axis=1)*.42)
     async with client() as session:
         await before_request()
         try:
             lines = await analyze(session, keys.gemini, audio, language, round(len(speech)*1000/RATE),
-                                  journal=journal, prefix=prefix, stage=stage)
+                                  journal=journal, prefix=prefix, stage=stage, speech=speech)
         except NoSpeech:
             # A non-silent vocal stem with no recognized words must not leak
             # the unmodified English mix into the finished film.
             if allow_narrator:
-                save_pcm(wav, mute_dialogue(bed, vocals))
+                backing = await asyncio.to_thread(prepare_bed, bed, speech, (), vocals)
+                save_pcm(wav, backing)
             raise
     lines = align_lines(lines, speech)
     refs = references(lines, speech, allow_narrator=allow_narrator, bed=bed)
     windows = tuple(speech_windows(speech[slice(*line.bounds)]) for line in lines)
-    return Plan(lines, language, refs, bed, keys.model, keys.version(), windows, vocals)
+    backing = await asyncio.to_thread(prepare_bed, bed, speech, lines, vocals)
+    return Plan(lines, language, refs, backing, keys.model, keys.version(), windows, vocals, True)
 
 
 def speech_windows(audio):
@@ -420,7 +447,8 @@ def place_pause(voice, windows, room):
     if not len(choices):
         return voice
     pos = min(choices, key=lambda i: strength[i] + strength.mean()*abs(i-target)/len(strength))
-    if strength[pos] > strength.mean()*.20:
+    if (strength[pos] > strength.mean()*.035 or
+            np.max(strength[pos-4:pos+5]) > strength.mean()*.055):
         return voice
     cut = int(pos)*block + block//2
     gap = min(room, c-b, c-a-cut)
@@ -432,7 +460,7 @@ def place_pause(voice, windows, room):
     return np.concatenate((voice[:cut], np.zeros((gap, 2), dtype=voice.dtype), voice[cut:]))
 
 
-def fit(raw, folder, index, samples, windows=()):
+def fit(raw, folder, index, samples, windows=(), words=2):
     """Trim quiet edges, change tempo without changing pitch, then fade edges."""
     source = folder / f"voice-{index}.wav"
     decoded = folder / f"decoded-{index}.wav"
@@ -448,6 +476,10 @@ def fit(raw, folder, index, samples, windows=()):
     # Use that space only when necessary, and never shift a reply to its middle.
     if not windows:
         windows = ((0, samples),)
+    if words < 2 and len(windows) > 1:
+        # A short translation can be a single word even when the source has two
+        # phrases. Keep it intact on the most prominent speech interval.
+        windows = (max(windows, key=lambda ab: ab[1]-ab[0]),)
     target = sum(b-a for a,b in windows)
     delay = min(windows[0][0], max(0, samples-round(len(voice)/1.65)))
     available = samples-delay
@@ -458,7 +490,7 @@ def fit(raw, folder, index, samples, windows=()):
         clean = folder / f"clean-{index}.wav"
         adjusted = folder / f"fit-{index}.wav"
         save_pcm(clean, voice)
-        tempo = max(.76, factor*1.005)
+        tempo = max(.81, factor*1.005)
         filters = (f"atempo={tempo:.6f}" if tempo <= 2 else
                    f"atempo={tempo**.5:.6f},atempo={tempo**.5:.6f}")
         ffmpeg("-protocol_whitelist", "file", "-f", "wav", "-i", clean,
@@ -509,13 +541,20 @@ def mute_dialogue(bed, intervals):
     return bed * gain[:, None]
 
 
+def prepare_bed(bed, speech, lines, vocals):
+    if os.getenv("VOX_BACKGROUND", "music").lower() == "mute":
+        return mute_dialogue(bed, vocals + tuple(line.bounds for line in lines))
+    return clean_bed(bed, speech, tuple(line.bounds for line in lines) + vocals)
+
+
 def duck_background(plan):
+    if plan.separated:
+        return plan.bed
     return mute_dialogue(plan.bed, plan.vocals + tuple(line.bounds for line in plan.lines))
 
 
 def mix_voice(src, plan, tracks):
-    mix = duck_background(plan) + tracks
-    mix *= .94 / max(.94, float(np.max(np.abs(mix))))
+    mix = mix_dialogue(duck_background(plan), tracks)
     output = src.with_name("mix.wav")
     save_pcm(output, mix)
     return output
@@ -525,7 +564,7 @@ def finish_mix(src, plan, tracks):
     output = mix_voice(src, plan, tracks)
     flac = src.with_name("mix.flac")
     ffmpeg("-i", output, "-c:a", "flac", flac)
-    return render(src, flac, plan.language)
+    return render(src, flac, plan.language, keep_original=False)
 
 
 def fish_parallelism():
@@ -554,7 +593,8 @@ async def generate(src, plan, keys, *, pcm_only=False, journal=None, prefix="", 
             start, end = line.bounds
             end = min(end, len(tracks))
             windows = plan.windows[i] if plan.windows else ()
-            voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start, windows)
+            voice = await asyncio.to_thread(fit, raw, src.parent, i, end-start, windows,
+                                            len(line.translation.split()))
             done += 1
             if stage:
                 await stage(.38 + .56 * done / len(plan.lines), "Ձայնավորում եմ")
