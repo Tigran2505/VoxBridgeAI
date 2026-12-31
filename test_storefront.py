@@ -1,5 +1,4 @@
 """Customer checkout, offline Telegram dispatch and long-file media checks."""
-from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -29,52 +28,74 @@ class Ledger(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "db"
         self.book = orders.Book(self.path)
-        self.book.create(OID, 7, ".mp4", 3_600_000, 231, KEYS.model)
+        self.book.create(OID, 7, ".mp4", 3_600_000, 550, KEYS.model)
         self.assertTrue(self.book.change(OID, 7, "choose", "quoted", language="ru"))
         self.assertTrue(self.book.change(OID, 7, "quoted", "invoice"))
 
     def test_price(self):
         shop = orders.Shop()
         self.assertFalse(shop.enabled)
-        self.assertEqual([shop.price(x) for x in (1000, 3_600_000, 10_800_000)], [1,231,693])
-        self.assertEqual(orders.Shop(hourly_cost=Decimal("2.6")).price(3_600_000), 400)
+        for ms, stars in [(1, 1), (1000, 1), (60_000, 10), (900_000, 138), (1_800_000, 275),
+                          (2_700_000, 413), (3_600_000, 550), (3_600_001, 551), (5_400_000, 825),
+                          (7_200_000, 1100), (9_000_000, 1375), (10_800_000, 1650)]:
+            with self.subTest(ms=ms):
+                self.assertEqual(shop.price(ms), stars)
+        self.assertEqual(orders.Shop(stars_per_hour=400).price(3_600_000), 400)
+        for bad in (0, -1, 3334, 1.5, True):
+            with self.assertRaises(ValueError):
+                orders.Shop(stars_per_hour=bad)
         for bad in (0, -1, 10_800_001):
             with self.assertRaises(ValueError):
                 shop.price(bad)
         with self.assertRaises(ValueError):
             orders.Shop(enabled=True)
 
+    def test_legacy_settings_and_quotes(self):
+        with patch("orders.dotenv_values", return_value={"COST_PER_HOUR_USD":"1.50",
+                                                        "REWARD_USD_PER_STAR":"0.013"}), \
+                patch.dict("os.environ", clear=True):
+            self.assertEqual(orders.Shop.load().price(3_600_000), 550)
+            with patch.dict("os.environ", {"STARS_PER_HOUR":"600"}):
+                self.assertEqual(orders.Shop.load().price(5_400_000), 900)
+        old = "b" * 32
+        self.book.create(old, 8, ".mp4", 3_600_000, 231, KEYS.model)
+        self.book.change(old, 8, "choose", "quoted", language="ru")
+        self.book.change(old, 8, "quoted", "invoice")
+        self.assertFalse(self.book.checkout(old, 8, "XTR", 550))
+        self.assertTrue(self.book.checkout(old, 8, "XTR", 231))
+        self.assertEqual(self.book.capture(old, 8, "XTR", 231, "original"), "paid")
+
     def test_atomic_checkout_and_duplicate_charges(self):
         b = self.book
-        for uid, cur, qty in ((8,"XTR",231), (7,"USD",231), (7,"XTR",1)):
+        for uid, cur, qty in ((8,"XTR",550), (7,"USD",550), (7,"XTR",1)):
             self.assertFalse(b.checkout(OID, uid, cur, qty))
-        self.assertTrue(b.checkout(OID,7,"XTR",231))
-        self.assertFalse(b.checkout(OID,7,"XTR",231))
+        self.assertTrue(b.checkout(OID,7,"XTR",550))
+        self.assertFalse(b.checkout(OID,7,"XTR",550))
         self.assertIsNone(b.next())
-        self.assertEqual(b.capture(OID,7,"XTR",231,"first"),"paid")
-        self.assertEqual(b.capture(OID,7,"XTR",231,"first"),"duplicate")
-        self.assertEqual(b.capture(OID,7,"XTR",231,"extra"),"refund")
+        self.assertEqual(b.capture(OID,7,"XTR",550,"first"),"paid")
+        self.assertEqual(b.capture(OID,7,"XTR",550,"first"),"duplicate")
+        self.assertEqual(b.capture(OID,7,"XTR",550,"extra"),"refund")
         row = b.next()
         self.assertEqual(row["charge"],"first")
         self.assertIsNone(b.next())
         b.finish(row,True)
         self.assertEqual(b.get(OID)["state"],"done")
         self.assertEqual([r["charge"] for r in b.refunds()],["extra"])
-        self.assertEqual(b.totals(), {"done": (1,231), "refund": (1,231)})
+        self.assertEqual(b.totals(), {"done": (1,550), "refund": (1,550)})
 
     def test_expired_or_unexpected_never_starts(self):
-        for uid, qty, charge in ((8,231,"wrong-user"), (7,1,"wrong-amount"), (7,231,"early")):
+        for uid, qty, charge in ((8,550,"wrong-user"), (7,1,"wrong-amount"), (7,550,"early")):
             self.assertEqual(self.book.capture(OID,uid,"XTR",qty,charge),"refund")
         with patch("orders.time.time",return_value=self.book.get(OID)["expires"]):
-            self.assertFalse(self.book.checkout(OID,7,"XTR",231))
+            self.assertFalse(self.book.checkout(OID,7,"XTR",550))
             self.assertEqual(self.book.expire(),[OID])
-            self.assertEqual(self.book.capture(OID,7,"XTR",231,"late"),"refund")
+            self.assertEqual(self.book.capture(OID,7,"XTR",550,"late"),"refund")
         self.assertIsNone(self.book.next())
         self.assertEqual(len(self.book.refunds()),4)
 
     def test_recovery_no_repeat_after_crash(self):
-        self.book.checkout(OID,7,"XTR",231)
-        self.book.capture(OID,7,"XTR",231,"charge")
+        self.book.checkout(OID,7,"XTR",550)
+        self.book.capture(OID,7,"XTR",550,"charge")
         recovered = orders.Book(self.path)
         recovered.recover()
         self.assertEqual(recovered.next()["uid"],7)
@@ -104,11 +125,11 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
         folder.mkdir()
         (folder/"source.mp4").write_bytes(b"stub")
         b = self.store.book
-        b.create(OID,7,".mp4",3_600_000,231,KEYS.model)
+        b.create(OID,7,".mp4",3_600_000,550,KEYS.model)
         b.change(OID,7,"choose","quoted",language="ru")
         b.change(OID,7,"quoted","invoice")
-        b.checkout(OID,7,"XTR",231)
-        b.capture(OID,7,"XTR",231,"charge")
+        b.checkout(OID,7,"XTR",550)
+        b.capture(OID,7,"XTR",550,"charge")
         return b.next()
 
     async def test_failed_processing_refund_persists_and_retries(self):
@@ -138,7 +159,7 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
         folder.mkdir()
         (folder/"source.mp4").write_bytes(b"test")
         book = self.store.book
-        book.create(OID,7,".mp4",3_600_000,231,KEYS.model)
+        book.create(OID,7,".mp4",3_600_000,550,KEYS.model)
         book.change(OID,7,"choose","quoted",language="ru")
         dp = Dispatcher()
         dp.include_router(self.store.router())
@@ -154,11 +175,11 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
         oid="f"*32
         self.store.folder(oid).mkdir()
         (self.store.folder(oid)/"source.mp4").write_bytes(b"test")
-        book.create(oid,7,".mp4",3_600_000,231,KEYS.model)
+        book.create(oid,7,".mp4",3_600_000,550,KEYS.model)
         book.change(oid,7,"choose","quoted",language="ru")
         book.change(oid,7,"quoted","invoice")
         query=SimpleNamespace(invoice_payload=orders.REFERENCE+oid,from_user=SimpleNamespace(id=7),
-                              currency="XTR",total_amount=231,answer=AsyncMock())
+                              currency="XTR",total_amount=550,answer=AsyncMock())
         with patch("availability.fish_funded",side_effect=[True,None,False,True]):
             self.assertTrue(await self.store.accepting(fresh=True))
             for expected in (False,False,True):
@@ -213,11 +234,11 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
                 invoices=[c.args[1] for c in network.await_args_list if c.args[1].__api_method__=="sendInvoice"]
                 self.assertEqual(len(invoices),1)
                 bill=invoices[0]
-                self.assertEqual((bill.currency,bill.prices[0].amount),("XTR",231))
+                self.assertEqual((bill.currency,bill.prices[0].amount),("XTR",550))
                 self.assertIn("/terms", bill.description)
                 self.assertNotIn("Gemini", bill.description)
                 self.assertNotIn("Fish", bill.description)
-                common=dict(currency="XTR",total_amount=231,invoice_payload=bill.payload)
+                common=dict(currency="XTR",total_amount=550,invoice_payload=bill.payload)
                 await send(pre_checkout_query={"id":"pc","from":user,**common})
                 self.assertTrue(network.await_args.args[1].ok)
                 self.assertIsNone(self.store.book.next())
@@ -261,10 +282,10 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
             invoices = [m for m in calls() if m.__api_method__ == "sendInvoice"]
             self.assertEqual(len(invoices), 1)
             bill = invoices[0]
-            self.assertEqual(bill.prices[0].amount, 231)
+            self.assertEqual(bill.prices[0].amount, 550)
             self.assertEqual(self.store.book.pending(7)["lang"], "ru")
             self.assertIsNone(self.store.book.next())
-            common = dict(currency="XTR", total_amount=231, invoice_payload=bill.payload)
+            common = dict(currency="XTR", total_amount=550, invoice_payload=bill.payload)
             await send(pre_checkout_query={"id":"10", "from":user, **common})
             self.assertTrue(calls()[-1].ok)
             payment = dict(**common, telegram_payment_charge_id="paid", provider_payment_charge_id="")
@@ -278,16 +299,16 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sum("Խնդրում եմ սպասեք" in text for text in texts), 1)
             self.assertEqual(sum(m.__api_method__ == "sendDocument" for m in calls()), 1)
             self.assertIn("100%", texts[-1])
-            self.assertEqual(self.store.book.totals(), {"done": (1,231)})
+            self.assertEqual(self.store.book.totals(), {"done": (1,550)})
 
     async def test_cancel_cannot_be_paid_or_revived(self):
         book = self.store.book
-        book.create(OID,7,".mp4",3_600_000,231,KEYS.model)
+        book.create(OID,7,".mp4",3_600_000,550,KEYS.model)
         self.assertFalse(book.change(OID,8,"choose","cancelled"))
         self.assertTrue(book.change(OID,7,"choose","cancelled"))
         self.assertFalse(book.change(OID,7,"choose","quoted",language="ru"))
-        self.assertFalse(book.checkout(OID,7,"XTR",231))
-        self.assertEqual(book.capture(OID,7,"XTR",231,"late"),"refund")
+        self.assertFalse(book.checkout(OID,7,"XTR",550))
+        self.assertEqual(book.capture(OID,7,"XTR",550,"late"),"refund")
         self.assertEqual(book.last_payment(7)["state"], "refund")
         self.assertIsNone(book.last_payment(8))
 
@@ -367,7 +388,7 @@ class Merchant(unittest.IsolatedAsyncioTestCase):
         dashboard = await self.send("/sales")
         open_button = dashboard.reply_markup.inline_keyboard[0][0]
         review = await self.click(open_button)
-        self.assertIn("231",review.text)
+        self.assertIn("550",review.text)
         self.assertIn("Fish S3 Pro",review.text)
         return review.reply_markup.inline_keyboard[0][0]
 
@@ -384,7 +405,7 @@ class Merchant(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.keys(False).model,eco_config.PAID)
         self.assertEqual(self.store.keys(True).model,eco_config.FREE)
         self.assertFalse(self.store.book.sales_open(8,self.shop))
-        self.assertFalse(self.store.book.sales_open(9,orders.Shop(owner_control=True,hourly_cost=Decimal("2"))))
+        self.assertFalse(self.store.book.sales_open(9,orders.Shop(owner_control=True,stars_per_hour=600)))
         self.assertFalse(self.store.book.sales_open(9,orders.Shop()))
         dashboard = await self.send("/sales")
         await self.click(dashboard.reply_markup.inline_keyboard[0][0])
@@ -418,18 +439,18 @@ class Merchant(unittest.IsolatedAsyncioTestCase):
         folder = self.store.folder(OID)
         folder.mkdir()
         (folder/"source.mp4").write_bytes(b"stub")
-        b.create(OID,7,".mp4",3_600_000,231,KEYS.model)
+        b.create(OID,7,".mp4",3_600_000,550,KEYS.model)
         b.change(OID,7,"choose","quoted",language="ru")
         b.change(OID,7,"quoted","invoice")
         self.store.set_sales(False)
         query=SimpleNamespace(invoice_payload=orders.REFERENCE+OID,from_user=SimpleNamespace(id=7),
-                              currency="XTR",total_amount=231,answer=AsyncMock())
+                              currency="XTR",total_amount=550,answer=AsyncMock())
         await self.store.checkout(query)
         self.assertFalse(query.answer.await_args.kwargs["ok"])
         self.store.set_sales(True)
         await self.store.checkout(query)
         self.assertTrue(query.answer.await_args.kwargs["ok"])
-        self.assertEqual(b.capture(OID,7,"XTR",231,"charge"),"paid")
+        self.assertEqual(b.capture(OID,7,"XTR",550,"charge"),"paid")
         self.store.set_sales(False)
         api=AsyncMock()
         api.refund_star_payment.return_value=True
@@ -490,13 +511,13 @@ class Merchant(unittest.IsolatedAsyncioTestCase):
         folder = self.store.folder(OID)
         folder.mkdir()
         (folder/"source.mp4").write_bytes(b"stub")
-        b.create(OID,7,".mp4",3_600_000,231,KEYS.model)
+        b.create(OID,7,".mp4",3_600_000,550,KEYS.model)
         b.change(OID,7,"choose","quoted",language="ru")
         b.change(OID,7,"quoted","invoice")
         self.assertTrue(self.store.ready(b.get(OID)))
-        self.assertTrue(b.checkout(OID,7,"XTR",231))
+        self.assertTrue(b.checkout(OID,7,"XTR",550))
         self.assertIsNone(b.next())
-        self.assertEqual(b.capture(OID,7,"XTR",231,"successful"),"paid")
+        self.assertEqual(b.capture(OID,7,"XTR",550,"successful"),"paid")
         with patch.object(longform,"render_order",return_value=[Path("result.mp4")]) as render:
             await self.store.process(b.next(),AsyncMock())
             self.assertEqual(render.await_args.args[3].model,eco_config.PAID)

@@ -10,7 +10,7 @@ header{border-bottom:1px solid #364057;padding-bottom:18px}b,em,a,strong{color:#
 .logo{letter-spacing:-1px;font-size:25px;font-weight:bold}.grid{display:grid;grid-template-columns:1fr 1fr;gap:22px;align-items:start}
 section{background:#1b2336;border:1px solid #343f58;border-radius:20px;padding:24px}h1{font-size:clamp(26px,4vw,41px);letter-spacing:-1px;line-height:1.3;margin:38px 0 12px}
 h2{font-size:20px;margin:0 0 18px}p,li,small,footer{color:#c2cce2}p{margin:0 0 18px}li+li{margin-top:12px}ol{padding-left:24px}input,button{color:inherit;background:#111a2a;border:1px solid #475672;border-radius:10px;padding:10px 14px;font:inherit}
-input{margin:6px 0;width:100%}button{cursor:pointer;flex:1}button:hover,button[aria-pressed=true]{background:#81e3cc;color:#101523}nav{gap:6px;margin-bottom:16px}
+input{margin:6px 0;width:100%}button{cursor:pointer;flex:1;min-width:26%}button:hover,button[aria-pressed=true]{background:#81e3cc;color:#101523}nav{gap:6px;margin-bottom:16px}
 .result{padding:16px 20px;background:#101828;border:1px solid #364861;border-radius:14px;margin:16px 0}
 strong{font-size:32px}code{font:14px Consolas,monospace;background:#121c30;padding:3px 5px;border-radius:4px;color:#b9d7ff;overflow-wrap:anywhere}
 summary{cursor:pointer;color:#b9d7ff;font-weight:600}details{margin-top:16px;border-top:1px solid #38445f;padding-top:14px}details p{margin:10px 0 0}
@@ -23,17 +23,19 @@ footer{margin-top:22px;font-size:14px}footer a{margin-right:18px}@media(max-widt
 <div class="grid">
 <section>
 <h2>Պատվերի հաշվիչ</h2>
-<nav aria-label="Տևողություն"><button data-min="1">1 ր</button><button data-min="45">45 ր</button><button data-min="60">1 ժ</button><button data-min="180">3 ժ</button></nav>
+<nav aria-label="Տևողություն"><button data-min="1">1 ր</button><button data-min="30">30 ր</button><button data-min="45">45 ր</button><button data-min="60">1 ժ</button><button data-min="120">2 ժ</button><button data-min="180">3 ժ</button></nav>
 <label>Տևողություն՝ րոպե<input id="mins" type="number" min="0.01" max="180" step="any" value="60"></label>
-<label>Մեկ ժամի հաշվարկային ինքնարժեք՝ USD<input id="cost" type="number" min=".0001" max="100" step="any" value="1.50"></label>
-<label>Մեկ Stars-ի հաշվարկային պարգև՝ USD<input id="rate" type="number" step="any" min=".0001" max="100" value=".013"></label>
+<label>Մեկ ժամի գին՝ ⭐<input id="hourly" type="number" min="1" max="3333" step="1" value="550"></label>
+<label>Մեկ ժամի մոտավոր ծախս՝ USD<input id="cost" type="number" min="0" step="any" placeholder="Լրացրու ըստ իրական ծախսի"></label>
+<label>Մեկ աստղի մոտավոր պարգև՝ USD<input id="rate" type="number" step="any" min=".0001" max="100" value=".013"></label>
 <div class="result" aria-live="polite">
-<div class="line">Գնորդը վճարում է <strong id="stars">231 ⭐</strong></div>
-<div class="line">Ինքնարժեք <span id="base"></span></div>
-<div class="line">Կրկնակի գին <span id="target"></span></div>
+<div class="line">Գնորդը վճարում է <strong id="stars">550 ⭐</strong></div>
+<div class="line">Մոտավոր պարգև <span id="target"></span></div>
+<div class="line">Մոտավոր ծախս <span id="base"></span></div>
+<div class="line">Ծախսից հետո <span id="net"></span></div>
 <div class="line">MP4 ֆայլեր <span id="parts"></span></div>
 </div>
-<small>Օրինակային հաշվարկ է։ Գնորդի վճարած դոլարային արժեքը կախված է Stars-ի ձեռքբերման գնից։ Այստեղ փոփոխությունները չեն փոխում բոտի կարգավորումները։</small>
+<small>Գինը հաշվվում է ամբողջ տևողությամբ ու մեկ անգամ կլորացվում վերև։ Դոլարային գնահատականները չեն փոխում գինը։ Այստեղ փոփոխությունները չեն փոխում բոտի կարգավորումները։</small>
 </section>
 <section>
 <h2>Սկսիր Windows-ում</h2>
@@ -69,12 +71,16 @@ footer{margin-top:22px;font-size:14px}footer a{margin-right:18px}@media(max-widt
 const el=id=>document.getElementById(id), presets=document.querySelectorAll('[data-min]');
 function update(){
  const m=el('mins').valueAsNumber, c=el('cost').valueAsNumber, r=el('rate').valueAsNumber;
- const base=m*c/60, n=Math.ceil(2*base/r-1e-10);
- const ok=m>=.01 && m<=180 && c>=.0001 && c<=100 && r>=.0001 && r<=100 && n<=10000;
+ const h=el('hourly').valueAsNumber, ms=Math.round(m*60000);
+ const ok=m>=.01 && m<=180 && Number.isInteger(h) && h>0 && h<=3333;
+ const n=Math.ceil(ms*h/3600000), base=ms*c/3600000;
+ const reward=r>=.0001 && r<=100 ? n*r : NaN;
+ const usd=x=>ok && Number.isFinite(x) ? '$'+x.toFixed(2) : '—';
  el('stars').textContent=ok?n+' ⭐':'—';
- el('base').textContent=ok?'$'+base.toFixed(2):'—';
- el('target').textContent=ok?'$'+(base*2).toFixed(2):'—';
- el('parts').textContent=ok?String(Math.ceil(m/5)):'—';
+ el('base').textContent=usd(c>=0 ? base : NaN);
+ el('target').textContent=usd(reward);
+ el('net').textContent=usd(c>=0 ? reward-base : NaN);
+ el('parts').textContent=ok?String(Math.ceil(ms/300000)):'—';
  presets.forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.min===m)));
 }
 presets.forEach(b=>b.onclick=()=>{el('mins').value=b.dataset.min;update()});

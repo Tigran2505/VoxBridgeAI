@@ -1,7 +1,6 @@
 """Fixed Telegram Stars quotes and durable, single-use payment transitions."""
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_CEILING
 import os
 from pathlib import Path
 import re
@@ -12,6 +11,8 @@ from dotenv import dotenv_values
 
 TTL = 20 * 60
 MAX_QUEUE = 5
+DEFAULT_STARS_PER_HOUR = 550
+HOUR_MS = 3_600_000
 ORDER_ID = re.compile(r"[0-9a-f]{32}")
 REFERENCE = "vox1_"
 
@@ -20,23 +21,22 @@ REFERENCE = "vox1_"
 class Shop:
     enabled: bool = False
     support: str = ""
-    hourly_cost: Decimal = Decimal("1.50")
-    reward: Decimal = Decimal("0.013")
+    stars_per_hour: int = DEFAULT_STARS_PER_HOUR
     owner_control: bool = False
 
     def __post_init__(self):
-        if not all(x.is_finite() and Decimal("0.0001") <= x <= 100 for x in (self.hourly_cost, self.reward)):
-            raise ValueError("Invalid shop prices")
+        if type(self.stars_per_hour) is not int or self.stars_per_hour < 1:
+            raise ValueError("STARS_PER_HOUR must be a positive integer")
         if (self.enabled or self.support) and not re.fullmatch("[A-Za-z][A-Za-z0-9_]{4,31}", self.support):
             raise ValueError("Set SUPPORT_USERNAME before enabling sales")
         if self.price(10_800_000) > 10000:
             raise ValueError("Price exceeds the store limit")
 
     def price(self, duration_ms):
-        if not 0 < duration_ms <= 10_800_000:
+        if type(duration_ms) is not int or not 0 < duration_ms <= 10_800_000:
             raise ValueError("Invalid duration")
-        stars = self.hourly_cost * 2 * duration_ms / (3_600_000 * self.reward)
-        return int(stars.to_integral_value(rounding=ROUND_CEILING))
+        # Round up once for the whole order, even when delivered in many parts.
+        return (duration_ms * self.stars_per_hour + HOUR_MS - 1) // HOUR_MS
 
     @classmethod
     def load(cls):
@@ -45,8 +45,7 @@ class Shop:
         # An explicit 0 remains a hard stop, even when this bot was previously opened in chat.
         mode = env.get("SALES_ENABLED", "owner")
         return cls(env.get("SALES_ENABLED") == "1", (env.get("SUPPORT_USERNAME") or "").lstrip("@"),
-                   Decimal(env.get("COST_PER_HOUR_USD") or "1.50"),
-                   Decimal(env.get("REWARD_USD_PER_STAR") or "0.013"), mode == "owner")
+                   int(env.get("STARS_PER_HOUR") or DEFAULT_STARS_PER_HOUR), mode == "owner")
 
 
 class Book:
@@ -70,9 +69,11 @@ class Book:
                 state TEXT NOT NULL, created INTEGER NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS queue ON orders(state, created)")
             db.execute("CREATE INDEX IF NOT EXISTS customer ON orders(uid, created)")
-            db.execute("""CREATE TABLE IF NOT EXISTS storefront(
+            # Prior USD-based storefront approvals do not authorize a new Stars rate.
+            # Existing order quotes and captured payments keep their original amount.
+            db.execute("""CREATE TABLE IF NOT EXISTS sales_approval(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner INTEGER NOT NULL,
-                cost TEXT NOT NULL, reward TEXT NOT NULL)""")
+                stars_per_hour INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS tickets(
                 code TEXT PRIMARY KEY, uid INTEGER NOT NULL, created INTEGER NOT NULL)""")
 
@@ -80,18 +81,17 @@ class Book:
         if not shop.owner_control:
             return shop.enabled
         with self.transaction() as db:
-            row = db.execute("SELECT * FROM storefront WHERE singleton=1").fetchone()
+            row = db.execute("SELECT * FROM sales_approval WHERE singleton=1").fetchone()
             return bool(row and owner > 0 and row["owner"] == owner and
-                        row["cost"] == str(shop.hourly_cost) and row["reward"] == str(shop.reward))
+                        row["stars_per_hour"] == shop.stars_per_hour)
 
     def set_sales(self, owner, shop, enabled):
         if not shop.owner_control or owner <= 0:
             raise ValueError("Sales managed by server")
         with self.transaction() as db:
-            db.execute("DELETE FROM storefront WHERE singleton=1")
+            db.execute("DELETE FROM sales_approval WHERE singleton=1")
             if enabled:
-                db.execute("INSERT INTO storefront VALUES (1,?,?,?)",
-                           (owner, str(shop.hourly_cost), str(shop.reward)))
+                db.execute("INSERT INTO sales_approval VALUES (1,?,?)", (owner, shop.stars_per_hour))
 
     def new_ticket(self, code, uid):
         # Only the reply route is stored. Never copy support messages into the ledger.
