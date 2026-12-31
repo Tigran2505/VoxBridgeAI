@@ -61,6 +61,7 @@ class Plan:
     model: str
     version: str = field(repr=False)
     windows: tuple = field(default=(), repr=False)
+    vocals: tuple = field(default=(), repr=False)
 
     @property
     def byte_count(self):
@@ -361,7 +362,10 @@ def separated_tracks(wav, journal, prefix):
 
 async def plan_audio(wav, language, keys, before_request, *, allow_narrator=False, journal=None, prefix="", stage=None):
     speech, bed = await asyncio.to_thread(separated_tracks, wav, journal, prefix)
+    vocals = vocal_intervals(speech)
     if np.mean(speech**2) < .000001:
+        if allow_narrator:
+            save_pcm(wav, mute_dialogue(bed, vocals))
         raise NoSpeech("Խոսքը չափազանց թույլ է։ Փորձիր ավելի հստակ ձայնով հատված։")
     audio = mono_wav(speech.mean(axis=1))
     async with client() as session:
@@ -373,12 +377,12 @@ async def plan_audio(wav, language, keys, before_request, *, allow_narrator=Fals
             # A non-silent vocal stem with no recognized words must not leak
             # the unmodified English mix into the finished film.
             if allow_narrator:
-                save_pcm(wav, bed)
+                save_pcm(wav, mute_dialogue(bed, vocals))
             raise
     lines = align_lines(lines, speech)
     refs = references(lines, speech, allow_narrator=allow_narrator, bed=bed)
     windows = tuple(speech_windows(speech[slice(*line.bounds)]) for line in lines)
-    return Plan(lines, language, refs, bed, keys.model, keys.version(), windows)
+    return Plan(lines, language, refs, bed, keys.model, keys.version(), windows, vocals)
 
 
 def speech_windows(audio):
@@ -478,22 +482,35 @@ def fit(raw, folder, index, samples, windows=()):
     return np.pad(voice, ((delay, 0), (0, 0))) if delay else voice
 
 
+def vocal_intervals(speech):
+    """Catch quiet untranscribed words and breaths on the isolated vocal stem."""
+    block = RATE // 50
+    if not len(speech):
+        return ()
+    power = np.add.reduceat(np.mean(speech**2, axis=1), np.arange(0, len(speech), block))
+    active = np.flatnonzero(power > block*.0015**2)
+    groups = np.split(active, np.flatnonzero(np.diff(active) > 15)+1)
+    return tuple((int(g[0])*block, min(len(speech), int(g[-1]+1)*block))
+                 for g in groups if len(g) >= 2)
+
+
+def mute_dialogue(bed, intervals):
+    """Cut the original mix completely under speech. Fade only in the gaps."""
+    gain = np.full(len(bed), .87, dtype=np.float32)
+    ramp = round(.075*RATE)
+    for a, b in intervals:
+        left = max(0, a-round(.12*RATE))
+        right = min(len(gain), b+round(.18*RATE))
+        gain[left:right] = 0
+        before = gain[max(0, left-ramp):left]
+        after = gain[right:right+ramp]
+        np.minimum(before, np.linspace(.87, 0, len(before)), out=before)
+        np.minimum(after, np.linspace(0, .87, len(after)), out=after)
+    return bed * gain[:, None]
+
+
 def duck_background(plan):
-    # Suppress residual dialogue BEFORE the first syllable and through its tail.
-    # The original full-gain ramp inside a line made its edges audible.
-    gain = np.full(len(plan.bed), .87, dtype=np.float32)
-    for line in plan.lines:
-        a, b = line.bounds
-        a = max(0, a - round(.12*RATE))
-        b += round(.18*RATE)
-        b = min(b, len(gain))
-        n = min(int(RATE * .075), (b-a)//2)
-        envelope = np.full(b-a, .045, dtype=np.float32)
-        envelope[:n] = np.linspace(.87, .045, n) if a else .045
-        if b < len(gain):
-            envelope[-n:] = np.linspace(.045, .87, n)
-        np.minimum(gain[a:b], envelope, out=gain[a:b])
-    return plan.bed * gain[:, None]
+    return mute_dialogue(plan.bed, plan.vocals + tuple(line.bounds for line in plan.lines))
 
 
 def mix_voice(src, plan, tracks):

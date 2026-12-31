@@ -181,7 +181,29 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         for i in (0,1,2,3,4):
             n=i*ec.RATE
             gain=np.linalg.norm(bed[n:n+300])/np.linalg.norm(p.bed[n:n+300])
-            self.assertAlmostEqual(gain,.045 if 1<=i<=3 else .87,places=3)
+            self.assertAlmostEqual(gain,0 if 1<=i<=3 else .87,places=3)
+
+    def test_quiet_words_outside_transcript_are_muted_with_margins(self):
+        speech = signal(4)*.025
+        speech[:2*ec.RATE] = 0
+        speech[3*ec.RATE:] = 0
+        p = ec.replace(plan(), lines=(), vocals=ec.vocal_intervals(speech))
+        clean = ec.duck_background(p)
+        self.assertFalse(clean[round(1.9*ec.RATE):round(3.15*ec.RATE)].any())
+        np.testing.assert_allclose(clean[:ec.RATE], p.bed[:ec.RATE]*.87)
+        np.testing.assert_allclose(clean[-ec.RATE:], p.bed[-ec.RATE:]*.87)
+
+    async def test_low_average_volume_cannot_restore_original_audio(self):
+        speech = signal(3)*.03
+        speech[ec.RATE//10:] = 0
+        with TemporaryDirectory() as tmp, patch.object(ec,"separate",return_value=(speech,signal(3,110))):
+            wav=Path(tmp)/"voice.wav"
+            ec.save_pcm(wav,signal(3))
+            with self.assertRaises(ec.NoSpeech):
+                await ec.plan_audio(wav,"hy",KEYS,AsyncMock(),allow_narrator=True)
+            audio = ec.read_pcm(wav)
+            self.assertFalse(audio[:ec.RATE//10].any())
+            self.assertTrue(audio[-ec.RATE:].any())
 
     def test_clean_sample_precedes_noisy_longer_line(self):
         p=plan()
@@ -198,4 +220,4 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
             ec.save_pcm(wav,signal(3))
             with self.assertRaises(ec.NoSpeech):
                 await ec.plan_audio(wav,"hy",KEYS,AsyncMock(),allow_narrator=True)
-            np.testing.assert_allclose(ec.read_pcm(wav),signal(3,110),atol=.0001)
+            self.assertFalse(ec.read_pcm(wav).any())
