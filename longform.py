@@ -1,5 +1,6 @@
 """Disk-backed media for the customer workflow. Keep only one minute of PCM in memory."""
 import asyncio
+from hashlib import file_digest
 import math
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import wave
 import aiohttp
 import numpy as np
 
+import checkpoints
 import economy
 import video_links as links
 from media import MAX_BYTES, MediaError, ffmpeg, source_args
@@ -193,41 +195,105 @@ def encode_part(src, wav, dest, offset, length):
         raise MediaError("Չստացվեց պատրաստել ուղարկվող ֆայլը։")
 
 
-async def render_order(src, duration_ms, language, keys, progress):
-    """Complete every part before delivery. Never retry an API call on an ambiguous failure."""
+def part_digest(path):
+    with path.open("rb") as audio:
+        return file_digest(audio, "sha256").digest()
+
+
+async def render_order(src, duration_ms, language, keys, progress, *, journal=None, stage=None):
+    """Retry local media errors once. Remote outcomes are persisted before use."""
+    for attempt in range(2):
+        try:
+            return await render_parts(src, duration_ms, language, keys, progress, journal, stage)
+        except (checkpoints.Uncertain, economy.NoSpeech):
+            raise
+        except checkpoints.Rejected:
+            # Only explicit refusals and failed connections are safe here.
+            if journal is None or attempt:
+                raise
+            await asyncio.sleep(60)
+        except (OSError, MediaError):
+            if journal is None or attempt:
+                raise
+            await asyncio.sleep(1)
+
+
+async def render_parts(src, duration_ms, language, keys, progress, journal, stage):
     video = src.suffix == ".mp4"
     pieces = list(spans(duration_ms, VIDEO_PART_MS if video else AUDIO_PART_MS))
     outputs = []
-    spoken = 0
+    spoken = False
+
     async def approved():
-        # Authorization and payment are checked once by the order worker.
+        # Authorization and payment were checked once for the order.
         return None
 
     for index, (offset, length) in enumerate(pieces, 1):
+        part = f"part-{index}"
+        dest = src.parent / (f"VoxBridge-{language}-{index:02d}" + (".mp4" if video else ".mp3"))
+        saved = journal.get(part) if journal else None
+        if saved is not None:
+            if not dest.is_file() or saved[1:] != await asyncio.to_thread(part_digest, dest):
+                raise checkpoints.Uncertain("Պահված ֆայլը վնասված է։")
+            spoken |= bool(saved[0])
+            outputs.append(dest)
+            await progress(offset + length, duration_ms)
+            continue
         if shutil.disk_usage(src.parent).free < 1_000_000_000:
             raise MediaError("Սերվերում բավարար տեղ չկա։")
-        dest = src.parent / (f"VoxBridge-{language}-{index:02d}" + (".mp4" if video else ".mp3"))
+        part_spoken = False
         with TemporaryDirectory(dir=src.parent) as tmp:
             audio = Path(tmp) / "track.wav"
             with wave.open(str(audio), "wb") as track:
                 track.setparams((2, 2, RATE, 0, "NONE", "not compressed"))
                 for start, size in spans(length, ANALYSIS_MS):
-                    with TemporaryDirectory(dir=tmp) as stage:
-                        wav = Path(stage) / "voice.wav"
+                    prefix = f"{part}/{start}"
+                    at = offset + start
+
+                    async def phase(fraction, label):
+                        if stage:
+                            await stage(at + round(size * fraction), duration_ms, label)
+
+                    with TemporaryDirectory(dir=tmp) as directory:
+                        wav = Path(directory) / "voice.wav"
                         result = wav
-                        if await asyncio.to_thread(cut, src, wav, offset + start, size):
-                            try:
-                                plan = await economy.plan_audio(wav, language, keys, approved, allow_narrator=True)
-                            except economy.NoSpeech:
-                                pass
-                            else:
-                                result = await economy.generate(wav, plan, keys, pcm_only=True)
-                                spoken += len(plan.lines)
-                                del plan
-                        await asyncio.to_thread(append_pcm, track, result, offset + start, size)
-                    await progress(offset + start + size, duration_ms)
-            await asyncio.to_thread(encode_part, src, audio, dest, offset, length)
+                        cached = await asyncio.to_thread(journal.get, prefix) if journal else None
+                        if cached is not None:
+                            part_spoken |= bool(cached[0])
+                            await asyncio.to_thread(wav.write_bytes, cached[1:])
+                        else:
+                            await phase(0, "Առանձնացնում եմ խոսքը")
+                            dubbed = False
+                            if await asyncio.to_thread(cut, src, wav, at, size):
+                                try:
+                                    plan = await economy.plan_audio(
+                                        wav, language, keys, approved, allow_narrator=True,
+                                        journal=journal, prefix=prefix, stage=phase)
+                                except economy.NoSpeech:
+                                    pass
+                                else:
+                                    result = await economy.generate(
+                                        wav, plan, keys, pcm_only=True, journal=journal,
+                                        prefix=prefix, stage=phase)
+                                    dubbed = part_spoken = True
+                                    del plan
+                            if journal:
+                                data = await asyncio.to_thread(result.read_bytes)
+                                await asyncio.to_thread(journal.publish, prefix, bytes([dubbed]) + data)
+                                del data
+                        await asyncio.to_thread(append_pcm, track, result, at, size)
+                    await progress(at + size, duration_ms)
+            if stage:
+                await stage(offset + length, duration_ms, "Պատրաստում եմ ֆայլը")
+            # Never treat a partial ffmpeg output as a committed part.
+            working = Path(tmp) / dest.name
+            await asyncio.to_thread(encode_part, src, audio, working, offset, length)
+            working.replace(dest)
+            if journal:
+                digest = await asyncio.to_thread(part_digest, dest)
+                await asyncio.to_thread(journal.publish, part, bytes([part_spoken]) + digest)
+        spoken |= part_spoken
         outputs.append(dest)
     if not spoken:
-        raise MediaError("Ձայնավորման համար խոսք չգտա։")
+        raise economy.NoSpeech("Հստակ խոսք չգտա։")
     return outputs

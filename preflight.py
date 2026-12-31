@@ -11,6 +11,7 @@ import time
 
 import aiohttp
 from availability import fish_funded
+import gemini
 import eco_config
 import eco_model
 import economy
@@ -36,6 +37,27 @@ def check_settings():
     print(f"Quote for 60 minutes: {shop.price(3600000)} Stars.")
 
 
+async def check_gemini(key):
+    if not key:
+        raise ValueError("Missing Gemini key")
+    failed = False
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=False) as session:
+        for endpoint in gemini.MODELS:
+            model = endpoint.removesuffix(":generateContent")
+            name = model.split("/")[-1]
+            try:
+                async with session.get(model, headers={"x-goog-api-key": key}, allow_redirects=False) as response:
+                    ok = response.status == 200 and "generateContent" in (await response.json()).get(
+                        "supportedGenerationMethods", [])
+                    print(f"{name} lookup " + ("OK." if ok else f"failed (HTTP {response.status})."))
+                    failed |= not ok
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                print(f"{name} lookup failed ({type(exc).__name__}).")
+                failed = True
+    if failed:
+        raise RuntimeError("Gemini unavailable")
+
+
 async def check_services():
     """No getUpdates, uploads, generation or payments. Never print API errors or identities."""
     from aiogram import Bot
@@ -52,14 +74,7 @@ async def check_services():
         if chat.id != cfg.owner or chat.type != "private":
             raise RuntimeError("owner chat")
     print("Telegram OK. Private owner chat and Stars accessible, no webhook.")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12), trust_env=False) as session:
-        async with session.get(economy.GEMINI.removesuffix(":generateContent"),
-                               headers={"x-goog-api-key": keys.gemini}, allow_redirects=False) as response:
-            if response.status != 200 or "generateContent" not in (await response.json()).get(
-                    "supportedGenerationMethods", []):
-                print(f"Gemini model lookup failed (HTTP {response.status}).")
-                raise RuntimeError("Gemini unavailable")
-    print("Gemini model lookup OK.")
+    await check_gemini(keys.gemini)
     funded = await fish_funded(keys.fish)
     if not funded:
         print("Fish API credit empty." if funded is False else "Fish API credit unavailable. Check billing:read.")
@@ -113,6 +128,7 @@ def main():
     parser.add_argument("--settings", action="store_true", help="validate local settings format")
     parser.add_argument("--benchmark", action="store_true", help="process synthetic 12s media offline")
     parser.add_argument("--services", action="store_true", help="read-only Telegram, Gemini and Fish checks")
+    parser.add_argument("--gemini", action="store_true", help="read-only lookups for all three Gemini models")
     args = parser.parse_args()
     folder = Path(os.environ.get("VOX_DATA_DIR") or Path(__file__).resolve().parent)
     stage = "runtime"
@@ -130,6 +146,9 @@ def main():
         if args.services:
             stage = "service access (Telegram, Gemini or Fish for sales)"
             asyncio.run(check_services())
+        elif args.gemini:
+            stage = "Gemini model access"
+            asyncio.run(check_gemini(eco_config.load().gemini))
         if args.benchmark:
             stage = "local media benchmark"
             benchmark(folder)

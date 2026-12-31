@@ -19,6 +19,7 @@ import sqlite3
 from datetime import datetime, timezone
 import eco_config
 import economy as ec
+import gemini
 from media import MediaError, ffmpeg
 
 KEYS = eco_config.Keys('fake-test-google', 'fake-test-fish')
@@ -55,21 +56,34 @@ class FakeReply:
             yield self.payload[start:start+n]
 
 
+def speech_reply(rows):
+    parts = [{"audioTranscription": {"speakerLabel": f"spk:{r['speaker']}",
+              "text": r["original"], "words": [{"word": r["original"],
+                  "startOffset": f"{float(r['start_ms']) / 1000}s", "endOffset": f"{r['end_ms'] / 1000}s"}]}}
+             for r in rows]
+    return FakeReply(json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": parts}}]}).encode())
+
+
+def draft_reply(rows):
+    payload = [{"id": i, "translation": r["translation"], "tone": r["tone"], "review": False}
+               for i, r in enumerate(rows)]
+    return FakeReply(json.dumps({"candidates": [{"finishReason": "STOP", "content": {
+        "parts": [{"text": json.dumps(payload)}]}}]}).encode())
+
+
 class API(unittest.IsolatedAsyncioTestCase):
     async def test_22_second_clip_repairs_gemini_boundaries_without_retry(self):
         rows = [dict(ROWS[1], start_ms="18400", end_ms=22230),
                 dict(ROWS[0], start_ms=4080.0, end_ms=9200),
                 dict(ROWS[0], start_ms=400, end_ms=4100, translation="Начало.")]
-        response = {"candidates": [{"finishReason": "STOP", "content": {
-            "parts": [{"text": json.dumps(rows)}]}}]}
-        with patch("aiohttp.ClientSession.post", return_value=FakeReply(json.dumps(response).encode())) as post:
+        ordered = sorted(rows, key=lambda r: float(r["start_ms"]))
+        with patch("aiohttp.ClientSession.post", side_effect=[speech_reply(ordered), draft_reply(ordered)]) as post:
             async with ec.client() as client:
                 lines = await ec.analyze(client, KEYS.gemini, b"wav", "ru", 22000)
-        post.assert_called_once()
-        cfg = post.call_args.kwargs["json"]["generationConfig"]
-        props = cfg["responseSchema"]["items"]["properties"]
-        self.assertEqual(props["end_ms"]["maximum"], 22000)
-        self.assertEqual(props["speaker"]["minimum"], 1)
+        self.assertEqual([c.args[0] for c in post.call_args_list], [gemini.TRANSCRIBE, gemini.TRANSLATE])
+        config = post.call_args_list[0].kwargs["json"]["generationConfig"]
+        self.assertEqual(config["audioTranscriptionConfig"], {
+            "diarization": True, "wordTimestamp": True, "mode": "VERBATIM"})
         self.assertEqual([(x.start, x.end) for x in lines],
                          [(400, 4090), (4090, 9200), (18400, 22000)])
         self.assertEqual([x.translation for x in lines], ["Начало.", ROWS[0]["translation"], ROWS[1]["translation"]])
@@ -80,13 +94,13 @@ class API(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.cost, 0)
         self.assertNotEqual(p.references[1]["audio"], p.references[2]["audio"])
         with patch("aiohttp.ClientSession.post") as post:
-            content = {"parts": [{"text": json.dumps(ROWS)}]}
-            post.return_value = FakeReply(json.dumps({"candidates":[{"finishReason":"STOP","content":content}]}).encode())
+            post.side_effect = [speech_reply(ROWS), draft_reply(ROWS)]
             async with ec.client() as client:
                 result = await ec.analyze(client, KEYS.gemini, b"wav", "ru", 5000)
                 self.assertEqual(result, p.lines)
                 args = post.call_args
-                self.assertEqual(args.args[0],ec.GEMINI)
+                self.assertEqual(args.args[0], gemini.TRANSLATE)
+                post.side_effect = None
                 self.assertEqual(args.kwargs['headers'], {'x-goog-api-key':KEYS.gemini})
                 self.assertFalse(args.kwargs['allow_redirects'])
                 self.assertIn('Russian',args.kwargs['json']['contents'][0]['parts'][0]['text'])
@@ -101,10 +115,10 @@ class API(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(body["references"],[p.references[line.speaker]])
                     self.assertEqual(body["text"],line.spoken)
                 post.return_value = FakeReply(b"unexpected secret",429)
-                with self.assertRaises(MediaError) as exc:
+                with patch("economy.asyncio.sleep", new_callable=AsyncMock), self.assertRaises(MediaError) as exc:
                     await ec.say(client, KEYS, p, p.lines[0])
                 self.assertNotIn("secret",str(exc.exception))
-                self.assertEqual(post.call_count,4)
+                self.assertEqual(post.call_count,7)
 
     async def test_never_upgrade_free(self):
         paid = eco_config.Keys(KEYS.gemini, KEYS.fish, eco_config.PAID)
@@ -216,18 +230,16 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
                       settings_version=KEYS.version())
         msg = AsyncMock()
         rows = [dict(ROWS[0], end_ms=90000)]
-        response = {"candidates": [{"finishReason": "STOP", "content": {
-            "parts": [{"text": json.dumps(rows)}]}}]}
         with patch.object(eco_config, "load", return_value=KEYS), \
              patch.object(bot, "materialize"), patch.object(bot, "reserve") as reserve, \
              patch.object(bot, "extract", return_value=(Path("sample.wav"), 22)), \
              patch.object(ec, "separate", return_value=(signal(22), None)), \
-             patch("aiohttp.ClientSession.post", return_value=FakeReply(json.dumps(response).encode())) as post, \
+             patch("aiohttp.ClientSession.post", return_value=speech_reply(rows)) as post, \
              patch.object(ec, "generate") as render:
             await bot.economy_flow(None, msg, job, "analyze", bot.Settings(7, enabled=True), bot.Queue())
         reserve.assert_called_once()
         post.assert_called_once()
-        self.assertEqual(post.call_args.args[0], ec.GEMINI)
+        self.assertEqual(post.call_args.args[0], gemini.TRANSCRIBE)
         render.assert_not_called()
         notice = msg.edit_text.await_args.args[0]
         self.assertIn("Gemini · տող 1", notice)
@@ -298,7 +310,7 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
                 choices = [b.callback_data.split(":")[1] for row in network.await_args.args[1].reply_markup.inline_keyboard for b in row]
                 self.assertEqual("v1" in choices, not free)
                 self.assertNotIn("analyze", choices)
-                self.assertIn("Gemini", network.await_args.args[1].text)
+                self.assertNotIn("Gemini", network.await_args.args[1].text)
                 await click(approve,8)
                 review.assert_not_called()
                 await click(approve)

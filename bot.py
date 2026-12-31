@@ -388,7 +388,7 @@ async def economy_flow(bot, msg, selected, action, cfg, queue):
             note = DELIVERY_UNCONFIRMED
         elif requested:
             note += ("\nՍտուգիր Gemini-ի օգտագործումը։ Fish-ին խոսք չի ուղարկվել։" if analyzing else
-                     "\nՍտուգիր Fish-ի ծախսը։ Հարցումներն ինքնաշխատ չեն կրկնվում։")
+                     "\nՍտուգիր Fish-ի ծախսը։ Անորոշ արդյունքով հարցումը չի կրկնվում։")
         else:
             note += "\nԱյս քայլից արտաքին ծառայության հարցում չի ուղարկվել։"
     try:
@@ -572,13 +572,13 @@ def handlers(cfg, queue=None):
                 if keys.ready and eco_model.installed():
                     if economy_trial(DATABASE) or remaining(DATABASE, cfg.limit):
                         job.settings_version = keys.version()
-                        info.append("Gemini՝ մեկ փորձ՝ ըստ սակագնի։")
+                        info.append("Ընտրիր ձայնավորման եղանակը։")
                         if keys.model == eco_config.FREE:
                             info.append("Fish Free · թույլատրում ես խոսքի փոխանցումն ու ձայների նմանակումը։")
-                            choices.append(("🟢 Economy · Հաստատել և ձայնավորել", "econ"))
+                            choices.append(("🟢 Economy · Ձայնավորել", "econ"))
                         else:
                             info.append("Fish S3 Pro · թարգմանությունից հետո առանձին կհաստատես գինը։")
-                            choices.append(("🟢 Economy · Հաստատել Gemini-ի հարցումը", "econ"))
+                            choices.append(("🟢 Economy · Թարգմանել", "econ"))
                     else:
                         info.append("Այսօրվա Economy փորձերն ավարտվել են։")
                 elif not cfg.can_pay(uid):

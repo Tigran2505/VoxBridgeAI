@@ -17,6 +17,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, Inl
                            LabeledPrice, Message, PreCheckoutQuery)
 
 from availability import CreditCheck
+from checkpoints import Journal
 import eco_config
 import eco_model
 import longform
@@ -57,6 +58,48 @@ def invoice_id(payload):
     return oid if payload.startswith(REFERENCE) and ORDER_ID.fullmatch(oid) else ""
 
 
+def wait_text(percent, dots):
+    return f"Խնդրում եմ սպասեք{'.' * dots} {percent}%"
+
+
+class Progress:
+    def __init__(self):
+        self.percent = 0
+        self.phase = ""
+        self.start = None
+        self.base = 0
+        self.eta = None
+
+    def update(self, done, total, phase):
+        fraction = done / total
+        if self.start is None:
+            self.start, self.base = time.monotonic(), fraction
+        self.percent = max(self.percent, min(94, int(fraction * 94)))
+        self.phase = phase
+        elapsed = time.monotonic() - self.start
+        if elapsed >= 10 and fraction > self.base:
+            self.eta = max(1, math.ceil(elapsed * (1-fraction) / (fraction-self.base) / 60))
+
+    def description(self):
+        remaining = f"մոտ {self.eta} րոպե" if self.eta else "Հաշվարկում եմ ժամանակը"
+        return f"{self.phase} · {self.percent}% · {remaining}"
+
+    async def animate(self, bot, uid, message_id):
+        dots = 1
+        while True:
+            await asyncio.sleep(3)
+            dots = dots % 3 + 1
+            try:
+                await bot.edit_message_text(wait_text(self.percent, dots), chat_id=uid,
+                                            message_id=message_id, request_timeout=8)
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(max(1, exc.retry_after + 1))
+            except TelegramBadRequest:
+                return
+            except Exception:
+                await asyncio.sleep(5)
+
+
 class Store:
     def __init__(self, root, shop, cfg, usage, queue):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -68,6 +111,8 @@ class Store:
         self.cooldown = {}
         self.recorded = {}
         self.progress = {}
+        self.languages = {}
+        self.notice_lock = asyncio.Lock()
         self.credit = CreditCheck()
         self.wake = asyncio.Event()
         self.refund_lock = asyncio.Lock()
@@ -170,8 +215,13 @@ class Store:
                 raise MediaError(OFF)
             self.book.create(oid, uid, src.suffix, ms, price, self.keys(owner).model)
             keep = True
-            await status.edit_text(f"{duration(ms)} · Ընտրիր լեզուն",
-                                   reply_markup=menu(oid, [(v[0], k) for k,v in LANGS.items()], 2))
+            language = self.languages.get(uid)
+            if (not owner and language and language[1] > time.monotonic()
+                    and self.book.change(oid, uid, "choose", "quoted", language=language[0])):
+                await self.invoice(bot, status, self.book.get(oid))
+            else:
+                await status.edit_text(f"{duration(ms)} · Ընտրիր լեզուն",
+                                       reply_markup=menu(oid, [(v[0], k) for k,v in LANGS.items()], 2))
         except Exception as exc:
             log.warning("Order input: %s", type(exc).__name__)
             if status:
@@ -201,7 +251,13 @@ class Store:
             label += f" · հերթում քո տեղը՝ {self.book.position(row['id'])}"
         elif state == "running":
             label = self.progress.get(row["id"], label)
-        buttons = menu(row["id"]) if state in ("choose", "quoted", "invoice") else None
+        buttons = None
+        if state == "choose":
+            buttons = menu(row["id"], [(v[0], k) for k, v in LANGS.items()], 2)
+        elif state == "quoted":
+            buttons = menu(row["id"], [("Բացել վճարումը" if row["stars"] else "Ձայնավորել", "confirm")])
+        elif state == "invoice":
+            buttons = menu(row["id"])
         await msg.answer(f"#{row['id'][:8]} · {label}", reply_markup=buttons)
 
     async def select(self, cb, bot):
@@ -227,17 +283,13 @@ class Store:
             count = math.ceil(ms / length)
             summary = f"{LANGS[action][0]} · {duration(ms)} · {count} ֆայլ"
             if row["stars"]:
-                text = (f"{summary}\nԸնդամենը՝ {row['stars']} ⭐\n"
-                        "Հաստատում եմ նյութի ու ձայների թույլտվությունը և ընդունում /terms պայմանները։")
-                button = "Համաձայն եմ · բացել վճարումը"
-            else:
-                calls = sum(math.ceil(part / longform.ANALYSIS_MS) for _, part in longform.spans(ms, length))
-                cap = calls * .06 if row["model"] == eco_config.PAID else 0
-                text = (f"{summary}\nGemini՝ մինչև {calls} հարցում · Fish՝ մինչև {cap:.2f} USD\n"
-                        "Անբավարար նմուշի դեպքում՝ սովորական AI ձայն։\n"
-                        "Հաստատում ես նյութի և ձայների օգտագործման իրավունքն ու API ծախսը։")
-                button = "Հաստատել ձայնավորումը"
-            await msg.edit_text(text, reply_markup=menu(oid, [(button, "confirm")]))
+                await self.invoice(bot, msg, self.book.get(oid))
+                return
+            calls = sum(math.ceil(part / longform.ANALYSIS_MS) for _, part in longform.spans(ms, length))
+            cap = calls * .06 if row["model"] == eco_config.PAID else 0
+            text = (f"{summary}\nFish Audio · մինչև ${cap:.2f}\n"
+                    "Հաստատում ես նյութի և ձայների օգտագործման իրավունքը։")
+            await msg.edit_text(text, reply_markup=menu(oid, [("Ձայնավորել", "confirm")]))
             return
         if action != "confirm" or state != "quoted" or not self.ready(row):
             return await cb.answer(EXPIRED)
@@ -248,26 +300,33 @@ class Store:
             await cb.answer()
             await msg.edit_text("Ընդունված է։ /status")
             return
-        if not await self.accepting(fresh=True):
+        await cb.answer()
+        await self.invoice(bot, msg, row)
+
+    async def invoice(self, bot, msg, row):
+        oid, uid = row["id"], row["uid"]
+        if not row["stars"] or not self.ready(row) or not await self.accepting(fresh=True):
             if self.book.change(oid, uid, "quoted", "cancelled"):
                 self.discard(oid)
                 await msg.edit_text(OFF)
-            return await cb.answer(OFF)
+            return
         if not self.book.change(oid, uid, "quoted", "invoice"):
-            return await cb.answer(EXPIRED)
-        await cb.answer()
+            return
         try:
             await bot.send_invoice(chat_id=uid, title="VoxBridge · AI ձայնավորում",
-                                   description=f"{duration(row['ms'])} · {LANGS[row['lang']][0]} · #{oid[:8]}",
+                                   description=(f"{duration(row['ms'])} · {LANGS[row['lang']][0]}\n"
+                                                "Վճարելով ընդունում ես /terms պայմանները և հաստատում, որ "
+                                                "ունես նյութի ու ձայների օգտագործման թույլտվություն։"),
                                    payload=REFERENCE+oid, provider_token="", currency="XTR",
                                    prices=[LabeledPrice(label="Ձայնավորում", amount=row["stars"])],
                                    start_parameter="order_"+oid, protect_content=True)
         except Exception:
             if self.book.change(oid, uid, "invoice", "quoted"):
-                await msg.edit_text("Հաշիվը չստեղծվեց։ Համաձա՞յն ես /terms պայմաններին և ձայնավորմանը։",
-                                    reply_markup=menu(oid, [(f"Համաձայն եմ · {row['stars']} ⭐", "confirm")]))
+                await msg.edit_text("Հաշիվը չստեղծվեց։ Փորձիր կրկին։",
+                                    reply_markup=menu(oid, [("Բացել վճարումը", "confirm")]))
             return
-        await msg.edit_text("Վճարիր ներքևի հաշվով։", reply_markup=menu(oid))
+        with contextlib.suppress(Exception):
+            await msg.delete()
 
     async def checkout(self, query):
         oid = invoice_id(query.invoice_payload)
@@ -301,7 +360,7 @@ class Store:
         if state == "paid":
             self.wake.set()
             oid = invoice_id(message.successful_payment.invoice_payload)
-            await message.answer(f"Վճարված է · #{oid[:8]} · /status")
+            await self.notice(bot, oid)
         elif state == "refund":
             await self.refund_pending(bot)
 
@@ -321,10 +380,30 @@ class Store:
                     with contextlib.suppress(Exception):
                         await bot.send_message(payment["uid"], f"Վերադարձվեց {payment['stars']} ⭐։")
 
+    async def notice(self, bot, oid):
+        # A receipt may be handled by the polling journal before the message handler.
+        async with self.notice_lock:
+            row = self.book.get(oid)
+            if not row or row["state"] not in ("paid", "running"):
+                return None
+            if row["notice"]:
+                return row["notice"]
+            try:
+                msg = await bot.send_message(row["uid"], wait_text(0, 1))
+                if type(msg.message_id) is int:
+                    self.book.remember_notice(oid, msg.message_id)
+                    return msg.message_id
+            except Exception as exc:
+                log.warning("Progress notice: %s", type(exc).__name__)
+
     async def process(self, row, bot):
         uid, oid = row["uid"], row["id"]
         label = "#" + oid[:8]
         delivered = False
+        notice = None
+        animator = None
+        meter = Progress()
+        reason = None
         try:
             if not self.ready(row):
                 raise MediaError("Պատվերի ֆայլը կամ ծառայությունը հասանելի չէ։")
@@ -337,49 +416,67 @@ class Store:
             else:
                 if uid != self.cfg.owner or not self.cfg.allowed(uid):
                     raise MediaError(OFF)
-                reserve(self.usage, self.cfg.limit, economy=True)
+                if not row["checkpointed"]:
+                    reserve(self.usage, self.cfg.limit, economy=True)
             src = self.folder(oid) / ("source"+row["ext"])
-            status = await bot.send_message(uid, f"{label} · Մշակում եմ…")
-            last = 0
+            stat = src.stat()
+            identity = "|".join(map(str, ("v1", oid, row["lang"], row["ms"], keys.model,
+                                          stat.st_size, stat.st_mtime_ns, longform.ANALYSIS_MS,
+                                          longform.VIDEO_PART_MS, longform.AUDIO_PART_MS)))
+            journal = Journal(src.parent / "steps.sqlite3", identity, resume=bool(row["checkpointed"]))
+            if not row["checkpointed"] and not self.book.mark_started(oid):
+                raise MediaError(EXPIRED)
+            notice = await self.notice(bot, oid)
+            if notice:
+                animator = asyncio.create_task(meter.animate(bot, uid, notice))
 
-            async def progress(done, total):
-                nonlocal last
-                pct = int(done * 100 / total)
-                self.progress[oid] = f"Մշակում եմ · {pct}%" if pct < 100 else "Պատրաստում եմ ֆայլերը"
-                if pct >= last + 10 and pct < 100:
-                    last = pct
-                    with contextlib.suppress(Exception):
-                        await status.edit_text(f"{label} · {pct}%")
+            async def progress(done, total, phase="Մշակում եմ"):
+                meter.update(done, total, phase)
+                self.progress[oid] = meter.description()
 
-            outputs = await longform.render_order(src, row["ms"], row["lang"], keys, progress)
+            outputs = await longform.render_order(src, row["ms"], row["lang"], keys, progress,
+                                                  journal=journal, stage=progress)
             if not outputs:
                 raise MediaError("Արդյունքը դատարկ է։")
             for n, path in enumerate(outputs, 1):
-                self.progress[oid] = f"Ուղարկում եմ · {n}/{len(outputs)}"
-                caption = f"{label} · {LANGS[row['lang']][0]} · {n}/{len(outputs)}"
-                for attempt in range(3):
-                    try:
-                        await bot.send_document(uid, FSInputFile(path), request_timeout=1800, caption=caption)
-                        break
-                    except TelegramRetryAfter as exc:
-                        # Telegram explicitly refused this upload. Never retry an ambiguous delivery.
-                        if attempt == 2 or not 0 <= exc.retry_after <= 120:
-                            raise
-                        await asyncio.sleep(exc.retry_after + 1)
+                meter.percent = 95 + 5 * (n-1) // len(outputs)
+                self.progress[oid] = f"Ուղարկում եմ · {n}/{len(outputs)} · {meter.percent}%"
+                caption = f"{LANGS[row['lang']][0]} · {n}/{len(outputs)}" if len(outputs) > 1 else None
+
+                async def deliver():
+                    for attempt in range(3):
+                        try:
+                            await bot.send_document(uid, FSInputFile(path), request_timeout=1800, caption=caption)
+                            return b"sent"
+                        except TelegramRetryAfter as exc:
+                            if attempt == 2 or not 0 <= exc.retry_after <= 120:
+                                raise
+                            await asyncio.sleep(exc.retry_after + 1)
+
+                await journal.once(f"send-{n}", path.name.encode(), deliver)
             delivered = True
-            with contextlib.suppress(Exception):
-                await status.edit_text(f"{label} · Պատրաստ է։")
         except Exception as exc:
             log.warning("Order %s failed: %s", label, type(exc).__name__)
             reason = str(exc) if isinstance(exc, (MediaError, DubbingError)) else "Մշակումը չավարտվեց։"
             if row["stars"]:
                 reason = "Չհաջողվեց ավարտել։ Սկսում եմ վերադարձը։ /paysupport"
-            with contextlib.suppress(Exception):
-                await bot.send_message(uid, f"{label} · {reason}")
         finally:
+            # Cancellation is a restart, not a terminal failure. Keep the paid
+            # receipt and its journal together until startup recovery.
             self.progress.pop(oid, None)
-            self.book.finish(row, delivered)
-            self.discard(oid)
+            if animator is not None:
+                animator.cancel()
+                await asyncio.gather(animator, return_exceptions=True)
+        self.book.finish(row, delivered)
+        self.discard(oid)
+        text = "Պատրաստ է · 100% ✅" if delivered else f"{label} · {reason}"
+        try:
+            if notice:
+                await bot.edit_message_text(text, chat_id=uid, message_id=notice)
+            elif not delivered:
+                await bot.send_message(uid, text)
+        except Exception:
+            pass
         if row["stars"] and not delivered:
             await self.refund_pending(bot)
 
@@ -427,6 +524,19 @@ class Store:
         async def refunded(msg: Message):
             self.book.refunded(msg.refunded_payment.telegram_payment_charge_id)
 
+        @r.callback_query(F.data.startswith("vb_lang|"))
+        async def language(cb: CallbackQuery):
+            uid = cb.from_user.id
+            code = cb.data.removeprefix("vb_lang|")
+            if (code not in LANGS or not isinstance(cb.message, Message)
+                    or cb.message.chat.id != uid or uid == self.cfg.owner):
+                return await cb.answer(EXPIRED)
+            now = time.monotonic()
+            self.languages = {k: v for k, v in self.languages.items() if v[1] > now}
+            self.languages[uid] = (code, now + 3600)
+            await cb.answer()
+            await cb.message.edit_text(f"{LANGS[code][0]} · Ուղարկիր տեսանյութը կամ հղումը։")
+
         @r.callback_query(F.data.startswith("vb|"))
         async def click(cb: CallbackQuery, bot: Bot):
             await self.select(cb, bot)
@@ -458,6 +568,17 @@ class Store:
                                   or (item.file_size or 0) > MAX_BYTES)
             if owner and not explicit and not long_file:
                 raise SkipHandler()
+            if command == "/start" and not owner:
+                self.cleanup()
+                if self.book.pending(uid):
+                    await self.status(msg)
+                    return
+                self.languages.pop(uid, None)
+                buttons = [InlineKeyboardButton(text=v[0], callback_data="vb_lang|" + k)
+                           for k, v in LANGS.items()]
+                await msg.answer("Ո՞ր լեզվով ես ուզում լսել։", reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[buttons[n:n+2] for n in range(0, len(buttons), 2)]))
+                return
             if command == "/id":
                 await msg.answer(str(uid))
                 return

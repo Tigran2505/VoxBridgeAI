@@ -11,6 +11,8 @@
 !lipsync.py
 !video_links.py
 !web_video.py
+!gemini.py
+!checkpoints.py
 !orders.py
 !merchant.py
 !availability.py

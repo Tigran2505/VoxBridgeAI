@@ -58,6 +58,13 @@ class Book:
                 id TEXT PRIMARY KEY, uid INTEGER NOT NULL, ext TEXT NOT NULL, ms INTEGER NOT NULL,
                 stars INTEGER NOT NULL, model TEXT NOT NULL, lang TEXT, state TEXT NOT NULL, expires INTEGER NOT NULL,
                 charge TEXT UNIQUE, created INTEGER NOT NULL)""")
+            columns = {r[1] for r in db.execute("PRAGMA table_info(orders)")}
+            if "checkpointed" not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN checkpointed INTEGER NOT NULL DEFAULT 0")
+            if "restarts" not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN restarts INTEGER NOT NULL DEFAULT 0")
+            if "notice" not in columns:
+                db.execute("ALTER TABLE orders ADD COLUMN notice INTEGER")
             db.execute("""CREATE TABLE IF NOT EXISTS payments(
                 charge TEXT PRIMARY KEY, uid INTEGER NOT NULL, oid TEXT NOT NULL, stars INTEGER NOT NULL,
                 state TEXT NOT NULL, created INTEGER NOT NULL)""")
@@ -189,9 +196,21 @@ class Book:
                 db.execute("UPDATE payments SET state=? WHERE charge=? AND state='paid'",
                            ("done" if delivered else "refund", row["charge"]))
 
-    def recover(self):
-        # A process interruption may have followed a billable API call. Never replay it.
+    def mark_started(self, oid):
         with self.transaction() as db:
+            return db.execute("""UPDATE orders SET checkpointed=1
+                                WHERE id=? AND state='running' AND checkpointed=0""", (oid,)).rowcount == 1
+
+    def remember_notice(self, oid, message_id):
+        with self.transaction() as db:
+            db.execute("UPDATE orders SET notice=? WHERE id=?", (message_id, oid))
+
+    def recover(self):
+        # Only resume jobs protected by an on-disk, per-request journal.
+        # Old unjournalled jobs and repeated crash loops go to refunds.
+        with self.transaction() as db:
+            db.execute("""UPDATE orders SET state='paid', restarts=restarts+1
+                          WHERE state='running' AND checkpointed=1 AND restarts<3""")
             db.execute("""UPDATE payments SET state='refund' WHERE state='paid' AND charge IN
                           (SELECT charge FROM orders WHERE state='running')""")
             db.execute("UPDATE orders SET state='failed' WHERE state='running'")

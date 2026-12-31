@@ -124,6 +124,8 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             b.change(oid,7,"quoted","invoice")
             b.checkout(oid,7,"XTR",1)
             b.capture(oid,7,"XTR",1,"test")
+            store.folder(oid).mkdir()
+            (store.folder(oid)/"source.mp4").write_bytes(b"input")
             limited = TelegramRetryAfter(method=SendDocument(chat_id=7,document="x"),
                                          message="slow down",retry_after=2)
             api.send_document.side_effect=[limited,True]

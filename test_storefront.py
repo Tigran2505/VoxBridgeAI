@@ -206,14 +206,17 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
                 await click(cb+"ru",uid=8)
                 self.assertEqual(self.store.book.get(oid)["state"],"choose")
                 await click(cb+"ru")
-                self.assertIn("231",network.await_args.args[1].text)
-                self.assertIn("/terms",network.await_args.args[1].text)
+                self.assertEqual(self.store.book.get(oid)["state"], "invoice")
+                await click(cb+"ru")
                 await click(cb+"confirm")
                 await click(cb+"confirm")
                 invoices=[c.args[1] for c in network.await_args_list if c.args[1].__api_method__=="sendInvoice"]
                 self.assertEqual(len(invoices),1)
                 bill=invoices[0]
                 self.assertEqual((bill.currency,bill.prices[0].amount),("XTR",231))
+                self.assertIn("/terms", bill.description)
+                self.assertNotIn("Gemini", bill.description)
+                self.assertNotIn("Fish", bill.description)
                 common=dict(currency="XTR",total_amount=231,invoice_payload=bill.payload)
                 await send(pre_checkout_query={"id":"pc","from":user,**common})
                 self.assertTrue(network.await_args.args[1].ok)
@@ -230,6 +233,52 @@ class Checkout(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.book.get(oid)["state"],"done")
                 self.assertIsNone(self.store.book.next())
                 self.assertFalse(self.store.folder(oid).exists())
+
+    async def test_start_language_first_one_invoice_one_notice_then_video(self):
+        dp = Dispatcher()
+        dp.include_router(self.store.router())
+        user = {"id":7, "is_bot":False, "first_name":"Viewer"}
+        msg = {"message_id":1, "date":1730000000, "chat":{"id":7,"type":"private"}, "from":user}
+        async with Bot("123:fake") as api:
+            api.session.make_request = AsyncMock(return_value=bot.Message.model_validate(msg).as_(api))
+            async def send(**fields):
+                await dp.feed_update(api, Update(update_id=1, **fields))
+            def calls():
+                return [c.args[1] for c in api.session.make_request.await_args_list]
+
+            async def receive(api, item, link, folder):
+                src = folder/"source.mp4"
+                src.write_bytes(b"sample")
+                return src
+
+            await send(message={**msg, "text":"/start"})
+            buttons = calls()[-1].reply_markup.inline_keyboard
+            select = next(x for row in buttons for x in row if x.callback_data == "vb_lang|ru")
+            await send(callback_query={"id":"5", "from":user, "message":msg,
+                                       "chat_instance":"a", "data":select.callback_data})
+            with patch("longform.receive", side_effect=receive), patch("longform.probe", return_value=3600000):
+                await send(message={**msg, "text":"https://example.org/sample.mp4"})
+            invoices = [m for m in calls() if m.__api_method__ == "sendInvoice"]
+            self.assertEqual(len(invoices), 1)
+            bill = invoices[0]
+            self.assertEqual(bill.prices[0].amount, 231)
+            self.assertEqual(self.store.book.pending(7)["lang"], "ru")
+            self.assertIsNone(self.store.book.next())
+            common = dict(currency="XTR", total_amount=231, invoice_payload=bill.payload)
+            await send(pre_checkout_query={"id":"10", "from":user, **common})
+            self.assertTrue(calls()[-1].ok)
+            payment = dict(**common, telegram_payment_charge_id="paid", provider_payment_charge_id="")
+            for _ in range(2):
+                await send(message={**msg, "message_id":3, "successful_payment":payment})
+            with patch("longform.render_order", return_value=[Path("result.mp4")]) as render:
+                await self.store.process(self.store.book.next(), api)
+                render.assert_awaited_once()
+            texts = [getattr(m, "text", None) or getattr(m, "description", "") or "" for m in calls()]
+            self.assertFalse(any("Gemini" in text or "Fish" in text for text in texts))
+            self.assertEqual(sum("Խնդրում եմ սպասեք" in text for text in texts), 1)
+            self.assertEqual(sum(m.__api_method__ == "sendDocument" for m in calls()), 1)
+            self.assertIn("100%", texts[-1])
+            self.assertEqual(self.store.book.totals(), {"done": (1,231)})
 
     async def test_cancel_cannot_be_paid_or_revived(self):
         book = self.store.book
