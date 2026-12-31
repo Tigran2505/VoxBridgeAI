@@ -2,6 +2,7 @@
 import asyncio
 from hashlib import file_digest
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -26,6 +27,7 @@ AUDIO_PART_MS = 1_800_000
 TYPES = {"video/mp4": ".mp4", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/mpeg": ".mp3"}
 TOO_LONG = "Առավելագույն տևողությունը 3 ժամ է։"
 TOO_BIG = "Ֆայլը մեծ է։ Ուղարկիր մինչև 2 ԳԲ MP4-ի ուղիղ HTTPS հղում։"
+CLOUD_LIMIT = "Այս պահին Telegram-ով կարող եմ վերցնել մինչև 19 ՄԲ։ Մինչև 2 ԳԲ MP4-ի համար ուղարկիր ուղիղ HTTPS հղում։"
 BAD_FILE = "Ուղարկիր ձայնով MP4, MP3 կամ M4A ֆայլ։"
 BAD_LINK = "Ներբեռնումը չստացվեց։ Փորձիր MP4-ի ուղիղ HTTPS հղում։"
 
@@ -111,14 +113,33 @@ async def receive(bot, message, link, folder):
         return await fetch_link(link, folder)
     item = message.video or message.audio or message.document
     suffix = TYPES.get(item.mime_type) if item else None
+    if item and not suffix and item.mime_type in (None, "application/octet-stream"):
+        extension = Path(getattr(item, "file_name", "") or "").suffix.lower()
+        if extension in TYPES.values():
+            suffix = extension
     if not suffix or not item.file_size:
         raise MediaError(BAD_FILE)
     if getattr(item, "duration", 0) and item.duration > 10800:
         raise MediaError(TOO_LONG)
-    if item.file_size > (MAX_SOURCE if bot.session.api.is_local else MAX_BYTES):
-        raise MediaError(TOO_BIG)
+    if not 0 < item.file_size <= MAX_SOURCE:
+        raise MediaError("Ընտրիր մինչև 2 ԳԲ ֆայլ։")
+    local = bot.session.api.is_local
+    if not local and item.file_size > MAX_BYTES:
+        raise MediaError(CLOUD_LIMIT)
     src = folder / ("source" + suffix)
-    await bot.download(item.file_id, destination=src, timeout=1800)
+    if local:
+        # In local mode getFile itself waits for the download. Bot.download's
+        # timeout only applies to the subsequent file transfer.
+        file = await bot.get_file(item.file_id, request_timeout=1800)
+        path = Path(file.file_path or "")
+        root = os.environ.get("LOCAL_BOT_ROOT")
+        if (not path.is_absolute() or path.is_symlink() or not path.is_file()
+                or (root and not path.resolve().is_relative_to(Path(root).resolve()))
+                or path.stat().st_size != item.file_size):
+            raise MediaError("Telegram-ի ֆայլը հասանելի չէ։ Նորից ուղարկիր այն։")
+        await asyncio.to_thread(shutil.copyfile, path, src)
+    else:
+        await bot.download(item.file_id, destination=src, timeout=1800)
     if src.stat().st_size != item.file_size:
         raise MediaError("Ներբեռնումը կիսատ է։ Նորից ուղարկիր ֆայլը։")
     return src

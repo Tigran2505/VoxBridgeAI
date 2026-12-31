@@ -21,6 +21,23 @@ from media import MAX_BYTES, MediaError, extract, ffmpeg, render
 
 
 class Tests(unittest.TestCase):
+    def test_unlimited_owner_keeps_private_access_and_does_not_consume_credits(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "ROOT", Path(tmp)), \
+                patch.object(setup_bot, "ENV", Path(tmp)/".env"), patch.dict(os.environ, {}, clear=True):
+            setup_bot.save("123:"+"x"*32, "7", "example", True, "unlimited")
+            _, cfg = app.load_settings()
+            self.assertIsNone(cfg.limit)
+            self.assertTrue(cfg.allowed(7))
+            self.assertFalse(cfg.allowed(8))
+            self.assertFalse(Settings(7, enabled=False, limit=None).allowed(7))
+            self.assertFalse(Settings(7, enabled=True, limit=0).allowed(7))
+            db = Path(tmp)/"usage.sqlite3"
+            reserve(db, 1)
+            for _ in range(15):
+                self.assertTrue(app.remaining(db, cfg.limit))
+                reserve(db, cfg.limit, economy=True)
+            self.assertEqual(app.remaining(db, 1), 0)
+
     def test_server_config_and_timeout_bounds(self):
         env = dict(TELEGRAM_TOKEN="123:dummy", OWNER_ID="7", PAID_ENABLED="1", DAILY_LIMIT="2",
                    GEMINI_API_KEY="fake-google-test", FISH_API_KEY="fake-fish-test",

@@ -11,7 +11,7 @@ class Uncertain(MediaError):
 
 
 class Rejected(MediaError):
-    """The connection was not established or the service explicitly rate-limited us."""
+    """No connection, explicit rate limit, or Gemini explicitly unavailable (503)."""
 
 
 class Journal:

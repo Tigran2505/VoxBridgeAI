@@ -202,7 +202,7 @@ class Store:
         keep = False
         status = None
         try:
-            status = await message.answer("Ստուգում եմ ֆայլը…")
+            status = await message.answer("Ներբեռնում ու ստուգում եմ ֆայլը…")
             folder = self.folder(oid)
             folder.mkdir(mode=0o700)
             if not await asyncio.to_thread(eco_model.installed):
@@ -587,8 +587,8 @@ class Store:
                     await msg.answer(f"VoxBridge · {OFF}\nԳնի օրինակ՝ /price · Քո ID-ն՝ /id")
                     return
                 limit = "2 ԳԲ" if bot.session.api.is_local else "19 ՄԲ"
-                await msg.answer(f"Ուղարկիր MP4, MP3 կամ M4A՝ մինչև {limit}։\n"
-                                 "Մեծ ֆայլի համար՝ MP4 հղում։ Մինչև 3 ժամ։\n/price · /terms · /status")
+                await msg.answer(f"Ուղարկիր MP4, MP3 կամ M4A՝ մինչև {limit} և 3 ժամ։\n"
+                                 "Կարող ես նաև ուղարկել MP4 հղում։\n/price · /terms · /status")
                 return
             try:
                 link = None if item else video_links.shared_link(text)

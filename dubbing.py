@@ -25,7 +25,9 @@ def quote(seconds: float, model: str) -> Decimal:
     return (Decimal(str(seconds)) * MODELS[model][1] / 60).quantize(Decimal("0.01"), rounding=ROUND_UP)
 
 
-def remaining(db: Path, daily_limit: int) -> int:
+def remaining(db: Path, daily_limit: int | None) -> int | float:
+    if daily_limit is None:
+        return float("inf")
     if not db.exists():
         return daily_limit
     with contextlib.closing(sqlite3.connect(db)) as con:
@@ -59,8 +61,10 @@ def economy_trial(db: Path) -> bool:
             "SELECT 1 FROM economy_trial WHERE day=date('now') AND used=0").fetchone())
 
 
-def reserve(db: Path, daily_limit: int, *, economy=False):
+def reserve(db: Path, daily_limit: int | None, *, economy=False):
     """Count attempts before sending. No media, user IDs, keys or URLs in this DB."""
+    if daily_limit is None:
+        return
     with contextlib.closing(sqlite3.connect(db)) as con, con:
         con.execute("BEGIN IMMEDIATE")
         if economy and daily_limit > 0 and _has_trial(con):

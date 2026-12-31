@@ -555,6 +555,35 @@ class LongMedia(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call.await_count,3)
             progress.assert_awaited_with(8000,8000)
 
+    async def test_telegram_local_large_file_timeout_and_size_guards(self):
+        item = SimpleNamespace(mime_type="video/mp4", file_size=longform.MAX_SOURCE, duration=162, file_id="abc")
+        message = SimpleNamespace(video=item)
+        api = SimpleNamespace(session=SimpleNamespace(api=SimpleNamespace(is_local=True)), get_file=AsyncMock())
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            source = folder / "telegram.mp4"
+            source.write_bytes(b"media")
+            api.get_file.return_value = SimpleNamespace(file_path=str(source))
+            # Simulate full-size files at the boundary without allocating gigabytes.
+            real_stat = Path.stat
+            def stat(path, *args, **kwargs):
+                info = real_stat(path, *args, **kwargs)
+                if path in (source, folder/"source.mp4"):
+                    return SimpleNamespace(st_size=longform.MAX_SOURCE, st_mode=info.st_mode)
+                return info
+            with patch.dict("os.environ", LOCAL_BOT_ROOT=str(folder)), patch.object(Path, "stat", stat):
+                got = await longform.receive(api, message, None, folder)
+                self.assertEqual(got.read_bytes(), b"media")
+                api.get_file.assert_awaited_once_with("abc", request_timeout=1800)
+                item.file_size += 1
+                with self.assertRaises(MediaError):
+                    await longform.receive(api, message, None, folder)
+                api.get_file.assert_awaited_once()
+            item.file_size = 5
+            with patch.dict("os.environ", LOCAL_BOT_ROOT=str(folder/"different")):
+                with self.assertRaises(MediaError):
+                    await longform.receive(api, message, None, folder)
+
     async def test_cloud_upload_and_ssrf_limits(self):
         message=SimpleNamespace(video=SimpleNamespace(mime_type="video/mp4",file_size=20_000_000,duration=200))
         api=SimpleNamespace(session=SimpleNamespace(api=SimpleNamespace(is_local=False)),download=AsyncMock())

@@ -184,6 +184,10 @@ async def request(client, endpoint, provider, cap, *, journal=None, step="", **o
 async def post(client, endpoint, provider, cap, **options):
     try:
         async with client.post(endpoint, allow_redirects=False, **options) as response:
+            if response.status == 503 and provider == "Gemini" and endpoint in gemini.MODELS:
+                # Only retry an explicit Gemini refusal. Timeouts and Fish writes stay ambiguous.
+                raise checkpoints.Rejected("Gemini · HTTP 503 · Ծառայությունը ժամանակավորապես անհասանելի է։ "
+                                           "Փորձիր մի փոքր ուշ։")
             if response.status == 429:
                 raise checkpoints.Rejected(f"{provider} · Հարցումների սահմանը լրացել է։")
             if response.status != 200:

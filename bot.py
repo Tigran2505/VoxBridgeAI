@@ -76,10 +76,10 @@ class Settings:
     owner: int = 0
     key: str = ""
     enabled: bool = False
-    limit: int = 1
+    limit: int | None = 1
 
     def allowed(self, uid):
-        return self.enabled and self.owner == uid and uid > 0 and self.limit > 0
+        return self.enabled and self.owner == uid and uid > 0 and (self.limit is None or self.limit > 0)
 
     def can_pay(self, uid):
         return self.allowed(uid) and bool(self.key)
@@ -410,7 +410,8 @@ def handlers(cfg, queue=None):
         extra = "/economy · /limit · /sales · /balance" if cfg.allowed(message.from_user.id) else "Միայն գնի հաշվարկ · /id"
         if cfg.can_pay(message.from_user.id):
             extra += " · /sync"
-        await message.answer(f"🎧 VoxBridge AI\n{RULES}\n{extra}")
+        limit = "2 ԳԲ" if message.bot and message.bot.session.api.is_local else "19 ՄԲ"
+        await message.answer(f"🎧 VoxBridge AI\n{RULES}\nTelegram-ով՝ մինչև {limit}։\n{extra}")
 
     @router.message(Command("economy"))
     async def economy_help(message: Message):
@@ -422,6 +423,9 @@ def handlers(cfg, queue=None):
     @router.message(Command("limit"))
     async def allowance(message: Message):
         if cfg.allowed(message.from_user.id):
+            if cfg.limit is None:
+                await message.answer("Քեզ համար օրական սահման չկա։ Ծառայությունների սահմանները գործում են։")
+                return
             extra = "\n🟢 Միայն Economy-ի համար կա 1 հավելյալ փորձ։" if economy_trial(DATABASE) else ""
             await message.answer(f"Ընդհանուր օրական փորձեր՝ {remaining(DATABASE, cfg.limit)}/{cfg.limit}։"
                                  + extra + "\nՍահմանը թարմանում է 00:00 UTC-ին։")
@@ -494,7 +498,7 @@ def handlers(cfg, queue=None):
                 return
             job = Job(uid, "", ".mp4", math.ceil(clip.seconds), time.monotonic()+600, clip=clip)
             note = f"{clip.seconds:.1f} վրկ · Ընտրիր լեզուն։"
-            if economy_trial(DATABASE):
+            if cfg.limit is not None and economy_trial(DATABASE):
                 note += "\n🟢 Economy-ի համար կա 1 հավելյալ փորձ։"
             elif not remaining(DATABASE, cfg.limit):
                 note += "\nԱյսօրվա փորձերն ավարտվել են։ Գինը կարող ես տեսնել հիմա։ Նոր փորձ՝ 00:00 UTC-ից հետո։"
@@ -570,7 +574,7 @@ def handlers(cfg, queue=None):
             if cfg.allowed(uid):
                 keys = eco_config.load()
                 if keys.ready and eco_model.installed():
-                    if economy_trial(DATABASE) or remaining(DATABASE, cfg.limit):
+                    if remaining(DATABASE, cfg.limit) or economy_trial(DATABASE):
                         job.settings_version = keys.version()
                         info.append("Ընտրիր ձայնավորման եղանակը։")
                         if keys.model == eco_config.FREE:
@@ -580,7 +584,7 @@ def handlers(cfg, queue=None):
                             info.append("Fish S3 Pro · թարգմանությունից հետո առանձին կհաստատես գինը։")
                             choices.append(("🟢 Economy · Թարգմանել", "econ"))
                     else:
-                        info.append("Այսօրվա Economy փորձերն ավարտվել են։")
+                        info.append("Բոտի օրական փորձերն ավարտվել են։ Սահմանը ստուգիր /limit հրամանով։")
                 elif not cfg.can_pay(uid):
                     info.append("Ստուգիր Economy-ի բանալիներն ու տեղային մոդելը։")
             if cfg.can_pay(uid) or not cfg.allowed(uid):
@@ -598,7 +602,7 @@ def handlers(cfg, queue=None):
             job.model = "econ"
             try:
                 await callback.answer()
-                if starting and not (economy_trial(DATABASE) or remaining(DATABASE, cfg.limit)):
+                if starting and not (remaining(DATABASE, cfg.limit) or economy_trial(DATABASE)):
                     await msg.edit_text("Այսօրվա փորձերն ավարտվել են։")
                     return
                 await economy_flow(bot, msg, job, "analyze" if starting else "speak", cfg, queue)
@@ -645,8 +649,9 @@ def load_settings():
     env = dotenv_values(ROOT / ".env", interpolate=False)
     env.update(os.environ)
     token = (env.get("TELEGRAM_TOKEN") or "").strip()
+    limit = (env.get("DAILY_LIMIT") or "1").strip().lower()
     cfg = Settings(int(env.get("OWNER_ID") or 0), (env.get("ELEVENLABS_API_KEY") or "").strip(),
-                   env.get("PAID_ENABLED") == "1", int(env.get("DAILY_LIMIT") or 1))
+                   env.get("PAID_ENABLED") == "1", None if limit == "unlimited" else int(limit))
     if not token:
         raise SystemExit("Missing TELEGRAM_TOKEN")
     keys = eco_config.load()

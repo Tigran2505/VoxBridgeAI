@@ -16,3 +16,4 @@ __pycache__/
 models/
 *.onnx
 .eco-*.tmp
+compose.override.yaml

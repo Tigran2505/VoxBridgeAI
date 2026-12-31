@@ -21,8 +21,9 @@ def save(token, owner, key, enabled, limit):
         raise ValueError("Ստուգիր ElevenLabs-ի բանալին։")
     if enabled and not (owner and (key or eco_config.load().ready)):
         raise ValueError("Լրացրու քո Telegram ID-ն և ElevenLabs-ի բանալին կամ նախ կարգավորիր ECONOMY.cmd-ը։")
-    if not re.fullmatch(r"(?:[1-9]|10)", limit):
-        raise ValueError("Ընտրիր օրական 1–10 փորձ։")
+    limit = limit.strip().lower()
+    if not re.fullmatch(r"(?:[1-9]|10|unlimited)", limit):
+        raise ValueError("Գրիր 1–10 կամ unlimited։")
     ENV.write_text(f"TELEGRAM_TOKEN={token}\nOWNER_ID={owner}\nELEVENLABS_API_KEY={key}\n"
                    f"PAID_ENABLED={int(enabled)}\nDAILY_LIMIT={limit}\n", encoding="utf-8")
 
@@ -52,7 +53,7 @@ def main():
     ttk.Label(frame, text="Միայն վճարովի փորձի համար", font=("Segoe UI", 11, "bold")).pack(anchor="w")
     owner = field("OWNER_ID", "2. Քո Telegram ID-ն   ·   Բոտին գրիր /id")
     key = field("ELEVENLABS_API_KEY", "3. ElevenLabs API key  ·  միայն Economy-ի համար պարտադիր չէ", True)
-    limit = field("DAILY_LIMIT", "Օրական փորձերի քանակը (1–10)", default="1")
+    limit = field("DAILY_LIMIT", "Քո օրական փորձերը (1–10 կամ unlimited՝ անսահման)", default="1")
     enabled = tk.BooleanVar(value=config.get("PAID_ENABLED") == "1")
     ttk.Checkbutton(frame, text="Թույլատրել մշակումը · վաճառքը միանում է առանձին",
                     variable=enabled).pack(anchor="w", pady=(14,5))

@@ -14,16 +14,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt \
     && python -m pip check
-COPY eco_model.py ./
+COPY --chmod=0644 eco_model.py ./
 RUN python eco_model.py
-COPY bot.py media.py dubbing.py economy.py eco_config.py stems.py lipsync.py video_links.py web_video.py ./
-COPY gemini.py checkpoints.py orders.py storefront.py longform.py merchant.py operations.py preflight.py availability.py ./
+COPY --chmod=0644 bot.py media.py dubbing.py economy.py eco_config.py stems.py lipsync.py video_links.py web_video.py ./
+COPY --chmod=0644 gemini.py checkpoints.py orders.py storefront.py longform.py merchant.py operations.py preflight.py availability.py ./
 USER vox
 RUN python -c "import bot, economy, sherpa_onnx, yt_dlp, eco_model; from media import ffmpeg; assert eco_model.installed(); ffmpeg('-version')"
 CMD ["python", "bot.py"]
 
 FROM runtime AS test
-COPY setup_bot.py clip_tool.py test_*.py ./
+COPY --chmod=0644 setup_bot.py clip_tool.py test_*.py ./
 RUN --network=none python -m unittest discover -v
 
 FROM runtime AS production

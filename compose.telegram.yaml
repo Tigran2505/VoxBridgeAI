@@ -1,0 +1,50 @@
+# Opt in with "bash server.sh telegram". No host port is published.
+x-telegram-image: &telegram-image aiogram/telegram-bot-api@sha256:8841ebdea959d190f81ab942d315c41acbcaa68bc7b99954bd4c6d491bf6168d
+services:
+  telegram-init:
+    image: *telegram-image
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["chown 10001:10001 /var/lib/telegram-bot-api"]
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    volumes:
+      - telegram:/var/lib/telegram-bot-api
+  telegram-api:
+    image: *telegram-image
+    depends_on:
+      telegram-init:
+        condition: service_completed_successfully
+    env_file: [.env.telegram]
+    user: "10001:10001"
+    entrypoint: ["/usr/local/bin/telegram-bot-api"]
+    command:
+      - --local
+      - --http-ip-address=127.0.0.1
+      - --http-port=8081
+      - --dir=/var/lib/telegram-bot-api
+      - --temp-dir=/tmp
+      - --verbosity=0
+    volumes:
+      - telegram:/var/lib/telegram-bot-api
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "2", "127.0.0.1", "8081"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  bot:
+    depends_on:
+      telegram-api:
+        condition: service_healthy
+    network_mode: service:telegram-api
+    volumes:
+      - telegram:/var/lib/telegram-bot-api:ro
+    environment:
+      LOCAL_BOT_API: http://127.0.0.1:8081
+      LOCAL_BOT_ROOT: /var/lib/telegram-bot-api
+volumes:
+  telegram:

@@ -25,6 +25,29 @@ def reply(data):
 
 
 class Translation(IsolatedAsyncioTestCase):
+    async def test_gemini_503_only_retries_failed_stage_and_checkpoints_once(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/"trial.db"
+            responses = [speech_reply(ROWS), FakeReply(b"", 503), FakeReply(b"", 503), draft_reply(ROWS)]
+            with patch("aiohttp.ClientSession.post", side_effect=responses) as post, \
+                    patch("economy.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                async with economy.client() as client:
+                    for resumed in (False, True):
+                        journal = Journal(path, "trial", resume=resumed)
+                        await economy.analyze(client, KEYS.gemini, b"wav", "ru", 5000, journal=journal)
+            self.assertEqual([p.args[0] for p in post.call_args_list],
+                             [gemini.TRANSCRIBE] + [gemini.TRANSLATE]*3)
+            self.assertEqual([s.args[0] for s in sleep.await_args_list], [3, 12])
+
+    async def test_gemini_503_stops_and_fish_503_never_replays(self):
+        for url, provider, attempts in [(gemini.REVIEW, "Gemini", 3), (economy.FISH, "Fish Audio", 1)]:
+            with patch("aiohttp.ClientSession.post", return_value=FakeReply(b"", 503)) as post, \
+                    patch("economy.asyncio.sleep", new_callable=AsyncMock):
+                async with economy.client() as client:
+                    with self.assertRaisesRegex(MediaError, "503"):
+                        await economy.request(client, url, provider, 10, json={})
+                self.assertEqual(post.call_count, attempts)
+
     async def test_review_only_difficult_ids_never_changes_clock_or_speaker(self):
         draft = [dict(id=i, translation=r["translation"], tone=r["tone"], review=bool(i))
                  for i, r in enumerate(ROWS)]
