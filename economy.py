@@ -144,6 +144,52 @@ class NoSpeech(MediaError):
     """An explicitly empty turn list is valid in part of a longer recording."""
 
 
+class InvalidClock(MediaError):
+    """A completed transcription failed validation before any translation request."""
+
+
+def cinema_rows(rows, duration_ms, speech):
+    """Repair clipped word cues before applying the strict, shared timeline checks."""
+    rows = [dict(row, end_ms=min(duration_ms, row["end_ms"])) for row in rows]
+    i = 0
+    while i < len(rows):
+        row = rows[i]
+        a, b = row["start_ms"], row["end_ms"]
+        if b-a > MAX_TURN_MS and speech is not None:
+            # A single final word can include the entire silent tail of the clip.
+            first, last = active_span(speech[round(a*RATE/1000):round(b*RATE/1000)])
+            if first < last:
+                row["end_ms"] = b = min(b, a + round(last*1000/RATE) + 20)
+                row["start_ms"] = a = max(a, a + round(first*1000/RATE) - 20)
+        if 0 < b-a < MIN_TURN_MS:
+            # Never merge across a reply or transfer words to another speaker.
+            choices = []
+            for j in (i-1, i):
+                if not 0 <= j < len(rows)-1:
+                    continue
+                left, right = rows[j:j+2]
+                gap = right["start_ms"] - left["end_ms"]
+                if (left["speaker"] == right["speaker"] and 0 <= gap <= 350
+                        and right["end_ms"]-left["start_ms"] <= MAX_TURN_MS
+                        and len(left["original"])+len(right["original"]) < 480):
+                    choices.append((gap, j))
+            if choices:
+                _, i = min(choices)
+                left, right = rows[i:i+2]
+                left["original"] += " " + right["original"]
+                left["end_ms"] = right["end_ms"]
+                del rows[i+1]
+                continue
+            # Only extend into unused time. Retain all the words and their order.
+            before = max((r["end_ms"] for r in rows[:i]), default=0)
+            after = rows[i+1]["start_ms"] if i+1 < len(rows) else duration_ms
+            end = min(after, a + MIN_TURN_MS)
+            if end >= b and end-MIN_TURN_MS >= before:
+                row.update(start_ms=end-MIN_TURN_MS, end_ms=end)
+        i += 1
+    return rows
+
+
 def parse_lines(data, duration_ms):
     if not isinstance(data, list):
         raise MediaError("Gemini-ի պատասխանի ձևաչափը սխալ է։")
@@ -259,10 +305,18 @@ async def analyze(client, key, audio, language, duration_ms, *, journal=None, pr
                              journal=journal, step=prefix + "/" + url.split("/")[-1], json=body)
 
     raw = await call(gemini.TRANSCRIBE, gemini.transcription(audio))
-    rows = gemini.turns(raw, duration_ms)
-    # Validate the clock before spending anything on translation. Temporary
-    # placeholders never enter a provider payload or Fish's actual text budget.
-    clock = parse_lines([dict(row, translation="x", tone="neutral") for row in rows], duration_ms)
+    try:
+        rows = gemini.turns(raw, duration_ms)
+        if cinema:
+            rows = cinema_rows(rows, duration_ms, speech)
+        # Validate the clock before spending anything on translation.
+        clock = parse_lines([dict(row, translation="x", tone="neutral") for row in rows], duration_ms)
+    except NoSpeech:
+        raise
+    except MediaError as exc:
+        if cinema:
+            raise InvalidClock(str(exc)) from exc
+        raise
     if language == "hy":
         clock = join_fragments(clock)
     timing = None

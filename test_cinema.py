@@ -22,6 +22,47 @@ from test_economy import ROWS, KEYS, FakeReply, draft_reply, speech_reply, signa
 
 
 class Cinema(unittest.IsolatedAsyncioTestCase):
+    def test_clipped_last_word_stays_with_its_speaker(self):
+        def cue(speaker, start, end, text):
+            return dict(speaker=speaker, start_ms=start, end_ms=end, original=text)
+        rows = [cue(1, 500, 1100, "Wait"), cue(1, 1170, 1210, "up"),
+                cue(2, 1430, 2130, "Why?"), cue(1, 2950, 3040, "Hey")]
+        fixed = economy.cinema_rows(rows, 3000, None)
+        self.assertEqual(fixed, [cue(1, 500, 1210, "Wait up"), rows[2], cue(1, 2750, 3000, "Hey")])
+        self.assertEqual(rows[0]["original"], "Wait")
+        locked = [rows[0], cue(2, 1100, 1140, "Ah"), cue(1, 1140, 2200, "Yes")]
+        self.assertEqual(economy.cinema_rows(locked, 3000, None), locked)
+        padded = np.pad(signal(1), ((0, RATE*16), (0, 0)))
+        fixed = economy.cinema_rows([cue(1, 0, 17000, "Hey")], 17000, padded)
+        self.assertTrue(1000 <= fixed[0]["end_ms"] < 1100)
+
+    async def test_invalid_clock_stops_before_translation_and_requires_new_confirmation(self):
+        rows = [dict(ROWS[0], start_ms=0, end_ms=40), dict(ROWS[1], start_ms=40)]
+        with TemporaryDirectory() as tmp, patch("aiohttp.ClientSession.post", return_value=speech_reply(rows)) as post, \
+                patch.object(economy, "separate", return_value=(signal(5), signal(5))):
+            wav = Path(tmp)/"audio.wav"
+            with self.assertRaises(economy.InvalidClock):
+                await cinema.prepare_scene(wav, wav, "key", AsyncMock())
+            self.assertTrue(wav.with_name("requests.invalid").is_file())
+            post.assert_called_once()
+
+    async def test_prefetch_is_local_and_reuses_stems(self):
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp)/"source.mp4"
+            def separate(wav):
+                for name in ("dialogue.wav", "background.wav"):
+                    cinema.save_pcm(wav.with_name(name), signal(1))
+            with patch.object(longform, "cut", side_effect=lambda src, wav, *_: wav.write_bytes(b"x")), \
+                    patch.object(economy, "separate", side_effect=separate) as split, \
+                    patch.object(economy, "analyze", side_effect=economy.InvalidClock) as analyze:
+                cinema.prefetch(src, 1000, 1000)
+                analyze.assert_not_called()
+                wav = src.parent/"section-1000"/"audio.wav"
+                with self.assertRaises(economy.InvalidClock):
+                    await cinema.prepare_scene(wav, wav, "test", AsyncMock())
+                split.assert_called_once()
+                analyze.assert_awaited_once()
+
     async def test_review_503_uses_same_prompt_on_backup_and_reuses_both_steps(self):
         rows = [dict(row, translation="Հասկացա։") for row in ROWS]
         data = json.loads(draft_reply(rows).payload)

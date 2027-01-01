@@ -649,6 +649,7 @@ def cinema_router(cfg, queue, root, *, enabled=False):
     import cinema
     import checkpoints
     import longform
+    from economy import InvalidClock
 
     router = Router()
     owner = (F.chat.type == ChatType.PRIVATE) & (F.from_user.id == cfg.owner)
@@ -762,7 +763,7 @@ def cinema_router(cfg, queue, root, *, enabled=False):
                 await msg.edit_text("Չեղարկված է։")
             elif action == "deliver":
                 await deliver(item)
-            elif action in ("analyze", "review"):
+            elif action in ("analyze", "review", "reclock"):
                 key = eco_config.load().gemini
                 if not key or not remaining(DATABASE, cfg.limit):
                     raise MediaError("Ստուգիր Gemini-ի բանալին ու փորձերի սահմանը։")
@@ -776,6 +777,11 @@ def cinema_router(cfg, queue, root, *, enabled=False):
                     src, sections = item
                 try:
                     scene = await cinema.prepare(src, key, stage, sections=sections)
+                except InvalidClock as exc:
+                    menu = offer("reclock", (src, sections), "Նորից ճանաչել միայն այս հատվածը")
+                    await msg.edit_text(str(exc) + " Նախորդ հատվածները պահված են 10 րոպե։ "
+                                        "Այս հատվածի նոր ճանաչումը կարող է կրեդիտ ծախսել։", reply_markup=menu)
+                    return
                 except checkpoints.Rejected as exc:
                     menu = offer("review", (src, sections), "Շարունակել նույն տեղից")
                     await msg.edit_text(str(exc) + " Արդյունքները կպահեմ 10 րոպե։", reply_markup=menu)

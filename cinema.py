@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import math
+import os
 import shutil
 import wave
 from pathlib import Path
@@ -173,7 +174,7 @@ async def prepare_scene(src, wav, gemini_key, stage):
     await stage(.05, "Առանձնացնում եմ խոսքը")
     path = src.with_name("requests.sqlite3")
     resume = path.is_file()
-    if resume:
+    if (wav.with_name("dialogue.wav").is_file() and wav.with_name("background.wav").is_file()):
         speech = await asyncio.to_thread(read_pcm, wav.with_name("dialogue.wav"))
         bed = await asyncio.to_thread(read_pcm, wav.with_name("background.wav"))
     else:
@@ -184,6 +185,11 @@ async def prepare_scene(src, wav, gemini_key, stage):
         try:
             lines = await economy.analyze(session, gemini_key, audio, "hy", round(len(speech)*1000/RATE),
                                           stage=stage, journal=journal, speech=speech, cinema=True)
+        except economy.InvalidClock:
+            # The caller will explicitly ask before requesting a replacement.
+            # The failed transcript never reached translation or synthesis.
+            path.replace(path.with_suffix(".invalid"))
+            raise
         except economy.NoSpeech:
             if src == wav:
                 clean = await asyncio.to_thread(economy.prepare_bed, bed, speech, (),
@@ -281,9 +287,26 @@ def restore(scene):
         scene.plan = replace(scene.plan, bed=arrays["bed"], references=refs)
 
 
+def prefetch(src, offset, length):
+    """Only local audio work, never a speculative provider request."""
+    target = src.parent / f"section-{offset}"
+    if target.exists() or shutil.disk_usage(src.parent).free < 1_500_000_000:
+        return
+    with TemporaryDirectory(dir=src.parent) as temp:
+        wav = Path(temp)/"audio.wav"
+        if not longform.cut(src, wav, offset, length):
+            return
+        economy.separate(wav)
+        target.mkdir()
+        for name in ("dialogue.wav", "background.wav", "audio.wav"):
+            (wav.parent/name).replace(target/name)
+
+
 async def prepare_movie(src, gemini_key, duration, stage, *, sections=None):
     movie = Movie(src, duration, sections if sections is not None else [])
-    for index, (offset, length) in enumerate(longform.spans(duration, longform.ANALYSIS_MS)):
+    spans = list(longform.spans(duration, longform.ANALYSIS_MS))
+    enabled = os.getenv("VOX_PREFETCH", os.getenv("VOX_SUPERVISED", "0")) == "1"
+    for index, (offset, length) in enumerate(spans):
         if index < len(movie.sections):
             continue
         if shutil.disk_usage(src.parent).free < 1_000_000_000:
@@ -291,8 +314,12 @@ async def prepare_movie(src, gemini_key, duration, stage, *, sections=None):
         folder = src.parent / f"section-{offset}"
         folder.mkdir(exist_ok=True)
         wav = folder / "audio.wav"
+        ahead = None
 
         async def phase(progress, label):
+            nonlocal ahead
+            if enabled and ahead is None and progress >= .12 and index + 1 < len(spans):
+                ahead = asyncio.create_task(asyncio.to_thread(prefetch, src, *spans[index+1]))
             await stage(.03 + .41*(offset+length*progress/.4)/duration, label)
 
         item = wav
@@ -304,6 +331,14 @@ async def prepare_movie(src, gemini_key, duration, stage, *, sections=None):
             else:
                 await asyncio.to_thread(offload, item)
                 wav.unlink()
+            finally:
+                if ahead is not None:
+                    drain = asyncio.gather(ahead, return_exceptions=True)
+                    try:
+                        await asyncio.shield(drain)
+                    except asyncio.CancelledError:
+                        await drain
+                        raise
             for name in ("background.wav", "dialogue.wav"):
                 (folder / name).unlink(missing_ok=True)
         movie.sections.append((offset, length, item))
