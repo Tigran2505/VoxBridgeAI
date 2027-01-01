@@ -644,6 +644,155 @@ def handlers(cfg, queue=None):
     return router
 
 
+def cinema_router(cfg, queue, root, *, enabled=False):
+    """An optional private preview, independent of Stars orders and the paid shop."""
+    import cinema
+    import checkpoints
+
+    router = Router()
+    owner = (F.chat.type == ChatType.PRIVATE) & (F.from_user.id == cfg.owner)
+    pending = None
+    timeout = None
+    directory = None
+
+    def clear():
+        nonlocal pending, timeout, directory
+        pending = None
+        if timeout:
+            timeout.cancel()
+            timeout = None
+        if directory:
+            directory.cleanup()
+            directory = None
+
+    def offer(step, item, label):
+        nonlocal pending, timeout
+        token = "cinema_" + secrets.token_hex(8)
+        pending = (token, step, item)
+        timeout = asyncio.get_running_loop().call_later(600, clear)
+        return keyboard(token, [(label, step)])
+
+    @router.message(owner, Command("cinema", "normal"))
+    @router.message(owner, lambda _: enabled, Command("start", "help", "dub"))
+    async def enter(message: Message):
+        nonlocal enabled
+        if queue.busy:
+            await message.answer("Մեկ այլ ֆայլ է մշակվում։")
+            return
+        if message.text.split()[0].split("@")[0].lower() == "/normal":
+            clear()
+            enabled = False
+            await message.answer("Սովորական ռեժիմ։ /start")
+            return
+        if not cfg.can_pay(cfg.owner) or not eco_config.load().gemini:
+            await message.answer("Ստուգիր սեփականատիրոջ և Cinema-ի բանալիների կարգավորումները։")
+            return
+        enabled = True
+        await message.answer("🎬 Հայերեն · Cinema\nՈւղարկիր անգլերեն MP4՝ մինչև 2 րոպե և 19 ՄԲ։ "
+                             "Նախ կտեսնես հայերեն տեքստը։ Սովորական ռեժիմ՝ /normal")
+
+    @router.message(owner, lambda _: enabled, F.video | F.document)
+    async def receive(message: Message):
+        if queue.busy or not cfg.can_pay(cfg.owner):
+            await message.answer("Փորձն այս պահին հասանելի չէ։")
+            return
+        try:
+            job = parse_file(message)
+            if job.suffix != ".mp4":
+                raise MediaError("Ուղարկիր MP4 տեսանյութ։")
+        except MediaError as exc:
+            await message.answer(str(exc))
+            return
+        if pending and pending[1] != "analyze":
+            await message.answer("Նախ ավարտիր կամ չեղարկիր նախորդ տեսանյութը։")
+            return
+        clear()
+        menu = offer("analyze", job, "Ունեմ թույլտվություն · Թարգմանել")
+        await message.answer("Gemini-ին կուղարկվի ձայնը։ Հաստատիր, որ ունես նյութի օգտագործման ու "
+                             "ձայների նմանակման թույլտվություն։ Ձայնավորումը կհաստատես առանձին։",
+                             reply_markup=menu)
+
+    @router.callback_query(F.data.startswith("cinema_"))
+    async def confirm(callback: CallbackQuery, bot: Bot):
+        nonlocal pending, timeout, directory
+        msg = callback.message
+        uid = callback.from_user.id
+        token, _, action = callback.data.partition(":")
+        if (not msg or msg.chat.type != ChatType.PRIVATE or msg.chat.id != uid or not cfg.can_pay(uid)
+                or queue.busy or not pending or pending[0] != token or action not in (pending[1], "cancel")):
+            await callback.answer("Կոճակն այլևս ակտիվ չէ։")
+            return
+        item = pending[2]
+        pending = None
+        timeout.cancel()
+        timeout = None
+        queue.busy = True
+
+        async def stage(fraction, label):
+            try:
+                await msg.edit_text(f"⏳ {label}… {round(100*fraction)}%")
+            except TelegramAPIError:
+                pass
+
+        async def deliver(path):
+            await stage(.97, "Ուղարկում եմ տեսանյութը")
+            try:
+                await upload_result(bot, msg, path, "🎬 Հայերեն · Cinema · AI ձայնավորում · ElevenLabs",
+                                    seconds=MAX_SECONDS, preview=True)
+            except Exception:
+                menu = offer("deliver", path, "Կրկին ուղարկել պատրաստի ֆայլը")
+                await msg.edit_text(DELIVERY_UNCONFIRMED, reply_markup=menu)
+                return
+            await msg.edit_text("Պատրաստ է · 100%")
+
+        try:
+            await callback.answer()
+            if action == "cancel":
+                await msg.edit_text("Չեղարկված է։")
+            elif action == "deliver":
+                await deliver(item)
+            elif action == "analyze":
+                key = eco_config.load().gemini
+                if not key or not remaining(DATABASE, cfg.limit):
+                    raise MediaError("Ստուգիր Gemini-ի բանալին ու փորձերի սահմանը։")
+                await stage(.01, "Ստանում եմ տեսանյութը")
+                directory = TemporaryDirectory(dir=root, prefix="cinema-")
+                src = Path(directory.name) / "scene.mp4"
+                await materialize(bot, item, src)
+                scene = await cinema.prepare(src, key, stage)
+                menu = offer("voice", scene, "Հաստատում եմ · Ձայնավորել")
+                await msg.edit_text(scene.preview(), reply_markup=menu)
+            else:
+                if action == "voice":
+                    reserve(DATABASE, cfg.limit)
+                path = await cinema.render(item, cfg.key, stage)
+                await deliver(path)
+        except cinema.RetakeNeeded as exc:
+            menu = offer("resume", item, "Հաստատում եմ · Միայն կարճ տողերը")
+            await msg.edit_text(str(exc), reply_markup=menu)
+        except checkpoints.Rejected as exc:
+            if action in ("voice", "resume"):
+                menu = offer("resume", item, "Շարունակել ձայնավորումը")
+                await msg.edit_text(str(exc) + " Պատրաստի տողերը նորից չեմ պատվիրի։", reply_markup=menu)
+            else:
+                await msg.edit_text(str(exc))
+        except (MediaError, DubbingError) as exc:
+            await msg.edit_text(str(exc))
+        except Exception as exc:
+            print("Cinema error", type(exc).__name__)
+            await msg.edit_text("Չհաջողվեց ավարտել։ Ստուգիր կրեդիտները նոր փորձից առաջ։")
+        finally:
+            queue.busy = False
+            if pending is None:
+                clear()
+
+    @router.shutdown()
+    async def cleanup():
+        clear()
+
+    return router
+
+
 def load_settings():
     validate_timeouts()
     env = dotenv_values(ROOT / ".env", interpolate=False)
@@ -693,6 +842,8 @@ async def serve(bot, cfg, shop, dp, queue, root):
         raise SystemExit("Telegram webhook active. Cannot use polling.")
     store = Store(root, shop, cfg, DATABASE, queue)
     store.cleanup(startup=True)
+    if cfg.can_pay(cfg.owner):
+        dp.include_router(cinema_router(cfg, queue, root, enabled="--cinema" in sys.argv))
     dp.include_router(store.router())
     dp.include_router(handlers(cfg, queue))
     last_poll = None

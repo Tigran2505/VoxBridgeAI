@@ -43,6 +43,8 @@ class Line:
     original: str
     translation: str
     tone: str
+    register: str = ""
+    compact: str = ""
 
     @property
     def spoken(self):
@@ -166,7 +168,8 @@ def parse_lines(data, duration_ms):
         if (not all(isinstance(x, str) and 0 < len(x) <= 480 and any(c.isalnum() for c in x)
                     for x in (src, dst)) or tone not in TONES or any(c in dst for c in "<>[]|")):
             raise MediaError("Թարգմանված տողերը ստուգումը չանցան։ Fish-ին ոչինչ չի ուղարկվել։")
-        rows.append((index, Line(sp, a, b, src.strip(), dst.strip(), tone)))
+        rows.append((index, Line(sp, a, b, src.strip(), dst.strip(), tone,
+                                 row.get("register", ""), row.get("short", ""))))
     lines = normalize_timeline(rows, duration_ms)
     if sum(len(x.spoken.encode()) for x in lines) > MAX_TEXT:
         raise MediaError("Տեքստը գերազանցեց Economy-ի ծախսի սահմանը։ Ուղարկիր կարճ հատված։")
@@ -231,7 +234,7 @@ def join_fragments(lines):
 
 
 async def analyze(client, key, audio, language, duration_ms, *, journal=None, prefix="", stage=None,
-                  speech=None):
+                  speech=None, cinema=False):
     async def call(url, body):
         if stage:
             fraction, label = {gemini.TRANSCRIBE: (.12, "Ճանաչում եմ խոսքը"),
@@ -259,7 +262,7 @@ async def analyze(client, key, audio, language, duration_ms, *, journal=None, pr
             # utterance from a weak stem or let a long trailing pause inflate it.
             estimate = max(heard, min(length, len(line.original.split())*260), 350)
             timing.append(min(length, estimate) if heard else length)
-    translated = await gemini.translate(call, clock, LANG[language], audio, timing=timing)
+    translated = await gemini.translate(call, clock, LANG[language], audio, timing=timing, cinema=cinema)
     return parse_lines(translated, duration_ms)
 
 
@@ -500,6 +503,15 @@ def fit(raw, folder, index, samples, windows=(), words=2, armenian_tone=None, ta
     ffmpeg("-protocol_whitelist", "file", "-f", "wav", "-i", source,
            "-map", "0:a:0", "-t", 36, "-ar", RATE, "-ac", 2, "-c:a", "pcm_s16le", decoded)
     voice = read_pcm(decoded)
+    return fit_pcm(voice, folder, index, samples, windows, words, armenian_tone, tail)
+
+
+class TightSlot(MediaError):
+    """No safe fit at the requested pace."""
+
+
+def fit_pcm(voice, folder, index, samples, windows=(), words=2, armenian_tone=None, tail=0,
+            *, max_tempo=1.35):
     first, last = active_span(voice)
     if last <= first:
         raise MediaError("Ձայնային տողը դատարկ էր։")
@@ -523,8 +535,8 @@ def fit(raw, folder, index, samples, windows=(), words=2, armenian_tone=None, ta
         if len(windows) == 1:
             voice = trim_long_pauses(voice, len(voice)-available)
         factor = max(1., len(voice)/available)
-        if factor > 1.35:
-            raise MediaError(f"Տող {index+1}․ հայերեն խոսքը պետք է ավելի կարճ ձևակերպել։")
+        if factor > max_tempo:
+            raise TightSlot(f"Տող {index+1}․ հայերեն խոսքը պետք է ավելի կարճ ձևակերպել։")
     else:
         delay = min(windows[0][0], max(0, samples-round(len(voice)/1.65)))
         available = samples-delay
@@ -535,14 +547,14 @@ def fit(raw, folder, index, samples, windows=(), words=2, armenian_tone=None, ta
         clean = folder / f"clean-{index}.wav"
         adjusted = folder / f"fit-{index}.wav"
         save_pcm(clean, voice)
-        tempo = min(1.35, factor*1.005) if armenian_tone is not None else max(.81, factor*1.005)
+        tempo = min(max_tempo, factor*1.005) if armenian_tone is not None else max(.81, factor*1.005)
         filters = (f"atempo={tempo:.6f}" if tempo <= 2 else
                    f"atempo={tempo**.5:.6f},atempo={tempo**.5:.6f}")
         ffmpeg("-protocol_whitelist", "file", "-f", "wav", "-i", clean,
                "-af", filters, "-c:a", "pcm_s16le", adjusted)
         voice = read_pcm(adjusted)
     if len(voice) > available + RATE * .05:
-        raise MediaError("Ձայնը չտեղավորվեց նախատեսված ժամանակում։")
+        raise TightSlot("Ձայնը չտեղավորվեց նախատեսված ժամանակում։")
     if len(voice) > available:
         # Compensate for atempo's frame rounding without cutting the final consonant.
         positions = np.linspace(0, len(voice)-1, available)

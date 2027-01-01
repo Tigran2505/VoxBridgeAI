@@ -17,6 +17,7 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 COPY --chmod=0644 eco_model.py ./
 RUN python eco_model.py
 COPY --chmod=0644 bot.py media.py dubbing.py economy.py eco_config.py stems.py soundtrack.py lipsync.py video_links.py web_video.py ./
+COPY --chmod=0644 cinema.py cinema_voice.py ./
 COPY --chmod=0644 gemini.py checkpoints.py orders.py storefront.py longform.py merchant.py operations.py preflight.py availability.py ./
 USER vox
 RUN python -c "import bot, economy, sherpa_onnx, yt_dlp, eco_model; from media import ffmpeg; assert eco_model.installed(); ffmpeg('-version')"

@@ -1,0 +1,158 @@
+"""Offline coverage for the private Cinema path. No customer, API or model needed."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from aiogram import Bot, Dispatcher
+from aiogram.types import Message, Update
+import numpy as np
+
+import bot
+import checkpoints
+import cinema
+import cinema_voice
+import economy
+import gemini
+from media import MediaError
+from stems import RATE
+from test_economy import ROWS, KEYS, draft_reply, speech_reply, signal
+
+
+class Cinema(unittest.IsolatedAsyncioTestCase):
+    async def test_complete_scene_is_reviewed_and_each_actor_keeps_one_voice(self):
+        rows = [dict(ROWS[0], translation="Դու եկա՞ր։"), dict(ROWS[1], translation="Ո՞ւր ես։")]
+        draft = draft_reply(rows).payload
+        data = json.loads(draft)
+        part = data["candidates"][0]["content"]["parts"][0]
+        reviewed = [dict(item, register="low") for item in json.loads(part["text"])]
+        reviewed[0].update(translation="Եկա՜ր։", tone="relieved", short="Վերջապես դու եկար։")
+        reviewed[1].update(short="Ո՞ւր։")
+        part["text"] = json.dumps(reviewed)
+        with patch.object(economy, "request", side_effect=[speech_reply(rows).payload, draft,
+                                                         json.dumps(data).encode()]) as call:
+            lines = await economy.analyze(None, "test", b"sound", "hy", 5000, cinema=True)
+        self.assertEqual([x.args[1] for x in call.await_args_list], list(gemini.MODELS))
+        prompt = call.await_args_list[-1].kwargs["json"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("film scene", prompt)
+        self.assertIn("Ո՞ւր ես։", prompt)
+        self.assertEqual([x.compact for x in lines], ["", "Ո՞ւր։"])
+        extra = economy.replace(lines[0], register="high", end=600)
+        inputs = cinema.inputs_for([*lines, extra])
+        self.assertEqual(inputs[0]["text"], "[relieved] Եկա՜ր։")
+        self.assertNotEqual(inputs[0]["voice_id"], inputs[1]["voice_id"])
+        self.assertEqual(inputs[0]["voice_id"], inputs[2]["voice_id"])
+        self.assertFalse(gemini.drafts(draft, {0, 1}, cinema=True))
+
+    async def test_only_long_line_is_replaced_after_new_approval(self):
+        lines = economy.parse_lines([dict(row, translation="Որտե՞ղ ես դու։", short="Ո՞ւր ես։",
+                                          register="low") for row in ROWS], 5000)
+        plan = economy.Plan(lines, "hy", {1: "one", 2: "two"}, signal(5), "test", "", ((), ()))
+        with TemporaryDirectory() as tmp:
+            scene = cinema.Scene(Path(tmp)/"test.mp4", plan, cinema.inputs_for(lines), None)
+            scene.voices = {0: signal(1)[:, 0], 1: signal(4)[:, 0]}
+            first = scene.voices[0]
+            with self.assertRaises(cinema.RetakeNeeded):
+                cinema.mix(scene)
+            self.assertEqual(list(scene.voices), [0])
+            self.assertEqual(scene.plan.lines[1].translation, "Ո՞ւր ես։")
+            with patch.object(cinema, "dialogue", new_callable=AsyncMock) as send, \
+                    patch.object(cinema, "decode", return_value=[first]), \
+                    patch.object(cinema_voice, "Converter") as converter, \
+                    patch.object(economy, "finish_mix", return_value="video"):
+                converter.return_value.transfer.return_value = [first]
+                self.assertEqual(await cinema.render(scene, "test", AsyncMock()), "video")
+                send.assert_awaited_once()
+                self.assertEqual(send.await_args.args[2], [scene.inputs[1]])
+                self.assertIs(scene.voices[0], first)
+                with self.assertRaises(economy.TightSlot):
+                    scene.shorten([1])
+
+    def test_refuses_mixed_or_insufficient_voice_samples(self):
+        lines = economy.parse_lines(ROWS, 5000)
+        speech, bed = signal(5), signal(5, 150)
+        self.assertEqual(set(cinema_voice.references(lines, speech, bed)), {1, 2})
+        with self.assertRaises(MediaError):
+            cinema_voice.references([lines[0], economy.replace(lines[0], speaker=2)], speech, bed)
+        with self.assertRaises(MediaError):
+            cinema_voice.references(lines, speech*0, bed)
+
+    def test_timing_and_request_limits(self):
+        items = [dict(text="ա"*400, voice_id=voice) for voice in ("one", "two")]
+        groups = list(cinema.batches(items*12))
+        self.assertEqual([item for g in groups for item in g], items*12)
+        self.assertTrue(all(sum(len(x["text"]) for x in g) <= 1800 for g in groups))
+        a, b = [dict(voice_id=item["voice_id"], dialogue_input_index=i,
+                     start_time_seconds=i, end_time_seconds=i+1) for i, item in enumerate(items)]
+        self.assertEqual(cinema.slices([a, b], items, RATE*2), [(0, RATE), (RATE, RATE*2)])
+        for bad in [[b], [b, a], [a, a], [a, dict(b, start_time_seconds=.7)],
+                    [a, dict(b, end_time_seconds=float("nan"))], [a, dict(b, voice_id="one")]]:
+            with self.assertRaises(MediaError):
+                cinema.slices(bad, items, 2*RATE)
+
+    async def test_completed_dialogue_cached_and_uncertain_call_never_retried(self):
+        with TemporaryDirectory() as tmp, patch.object(economy, "post") as post:
+            journal = checkpoints.Journal(Path(tmp)/"test.sqlite3", "test")
+            post.side_effect = [b"audio", checkpoints.Uncertain("timeout")]
+            group = [{"voice_id": "test", "text": "Հա։"}]
+            for _ in range(2):
+                self.assertEqual(await cinema.dialogue(None, "test", group, journal), b"audio")
+            self.assertEqual(post.await_args.kwargs["json"], dict(inputs=group, language_code="hy",
+                                                                   model_id="eleven_v4"))
+            for _ in range(2):
+                with self.assertRaises(checkpoints.Uncertain):
+                    await cinema.dialogue(None, "test", group*2, journal)
+            self.assertEqual(post.await_count, 2)
+
+    async def test_owner_only_separate_approval_replay_and_delivery(self):
+        dp = Dispatcher()
+        queue = bot.Queue()
+        owner = {"id": 7, "first_name": "Test", "is_bot": False}
+        msg = {"message_id": 1, "date": 1730000000, "chat": {"id": 7, "type": "private"}, "from": owner}
+        video = dict(msg, video=dict(file_id="f", file_unique_id="g", mime_type="video/mp4",
+                                     file_size=9000, duration=30, width=144, height=96))
+        with TemporaryDirectory() as tmp, patch.object(bot.eco_config, "load", return_value=KEYS), \
+                patch.object(bot, "materialize", new_callable=AsyncMock), \
+                patch.object(cinema, "prepare", new_callable=AsyncMock) as prepare, \
+                patch.object(cinema, "render", new_callable=AsyncMock) as render, \
+                patch.object(bot, "upload_result", new_callable=AsyncMock) as upload:
+            dp.include_router(bot.cinema_router(bot.Settings(7, "test", True, None), queue, Path(tmp)))
+            prepare.return_value = Mock(preview=lambda: "Հայերեն")
+            render.side_effect = [checkpoints.Rejected("limit"), Path(tmp)/"dub.mp4"]
+            upload.side_effect = [TimeoutError, None]
+            async with Bot("123:fake") as api:
+                network = AsyncMock(return_value=Message.model_validate(msg).as_(api))
+                api.session.make_request = network
+
+                def button():
+                    return network.await_args.args[1].reply_markup.inline_keyboard[0][0].callback_data
+
+                async def click(value, uid=7):
+                    data = {"id": "10", "message": msg, "chat_instance": "test",
+                            "from": dict(owner, id=uid), "data": value}
+                    await dp.feed_update(api, Update(update_id=4, callback_query=data))
+
+                await dp.feed_update(api, Update(update_id=1, message=dict(msg, text="/cinema")))
+                self.assertIn("Cinema", network.await_args.args[1].text)
+                await dp.feed_update(api, Update(update_id=2, message=dict(video, **{"from": dict(owner, id=9)})))
+                self.assertEqual(network.await_count, 1)
+                await dp.feed_update(api, Update(update_id=3, message=video))
+                token = button()
+                await click(token, 9)
+                prepare.assert_not_awaited()
+                await click(token)
+                prepare.assert_awaited_once()
+                render.assert_not_awaited()
+                consent = button()
+                await click(consent)
+                retry = button()
+                await click(consent)
+                render.assert_awaited_once()
+                await click(retry)
+                await click(button())
+                self.assertEqual(render.await_count, 2)
+                self.assertEqual(upload.await_count, 2)
+                self.assertFalse(queue.busy)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+                await dp.emit_shutdown()

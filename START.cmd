@@ -21,9 +21,17 @@ if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto fail
 :launch
+if /i "%~1"=="--cinema" goto cinema
 if /i "%~1"=="--economy" goto economy
 if /i "%~1"=="--clip" goto clip
 ".venv\Scripts\python.exe" -B setup_bot.py
+if errorlevel 1 goto fail
+exit /b 0
+:cinema
+".venv\Scripts\python.exe" -B -c "import onnxruntime" 2>nul
+if errorlevel 1 ".venv\Scripts\python.exe" -m pip install onnxruntime==1.32.0
+if errorlevel 1 goto fail
+".venv\Scripts\python.exe" -B -u bot.py --cinema
 if errorlevel 1 goto fail
 exit /b 0
 :clip

@@ -2,6 +2,8 @@
 !Dockerfile
 !requirements.txt
 !bot.py
+!cinema.py
+!cinema_voice.py
 !media.py
 !dubbing.py
 !economy.py
