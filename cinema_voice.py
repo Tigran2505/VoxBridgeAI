@@ -1,5 +1,6 @@
 """CPU-only voice transfer for a single private, consented Armenian scene."""
 from collections import defaultdict
+from dataclasses import dataclass
 from hashlib import file_digest
 from pathlib import Path
 import subprocess
@@ -125,17 +126,23 @@ def references(lines, speech, bed):
             energy = float(np.mean(voice**2))
             score = energy / (.0001 + float(np.mean(bed[start:stop]**2)))
             score *= min(1, heard/RATE) ** .5
+            # A shout often wins on raw energy. Prefer ordinary, sustained
+            # speech for identity, keeping expressive turns for delivery.
+            expressive = (line.tone in ("whisper", "angry", "excited", "urgent")
+                          or line.delivery in ("raised", "whispered"))
             balance_take(voice, "neutral")
             fade = np.linspace(0, 1, RATE//100)[:, None]
             voice[:len(fade)] *= fade
             voice[-len(fade):] *= fade[::-1]
-            choices[line.speaker].append((score, voice.mean(axis=1), heard))
+            choices[line.speaker].append((score, voice.mean(axis=1), heard, expressive))
     result = {}
     for speaker in sorted({line.speaker for line in lines}):
-        best = sorted(choices[speaker], key=lambda pair: -pair[0])[:6]
-        if sum(heard for _, _, heard in best) < .45*RATE:
+        candidates = sorted(choices[speaker], key=lambda pair: -pair[0])
+        ordinary = [c for c in candidates if not c[3] and c[0] >= candidates[0][0]*.08][:6]
+        best = ordinary if sum(c[2] for c in ordinary) >= 2*RATE else candidates[:6]
+        if sum(c[2] for c in best) < .45*RATE:
             raise MediaError(f"Խոսող {speaker}․ ձայնի նմուշը կարճ է։ Ընտրիր ավելի երկար երկխոսություն։")
-        result[speaker] = np.concatenate([part for _, part, _ in best])[:8*RATE]
+        result[speaker] = np.concatenate([c[1] for c in best])[:8*RATE]
     return result
 
 
@@ -155,6 +162,128 @@ def check_coverage(take, converted):
     missing = (before > .09) & (nearby < before*.055)
     if np.any(np.convolve(missing.astype(int), np.ones(7), "same") >= 5):
         raise MediaError(BAD_TAKE)
+
+
+@dataclass(frozen=True)
+class Performance:
+    hz: float = 0.
+    relative_db: float = 0.
+
+
+def weak_reference(mono):
+    """Detect thin separator residue with almost no low speech harmonics."""
+    if mono.ndim != 1 or len(mono) < int(.45*RATE) or not np.isfinite(mono).all():
+        return True
+    frames = mono[:len(mono)//2048*2048].reshape(-1, 2048)
+    power = np.abs(np.fft.rfft(frames*np.hanning(2048)))**2
+    low = power[:, :round(600*2048/RATE)].sum()
+    return bool(low < .08*power.sum() or np.mean(mono**2) < 1e-6)
+
+
+def pitch_hz(mono):
+    """Median voiced pitch. Reject short, noisy or mostly unvoiced takes."""
+    # Downsample sixfold with a boxcar filter. Look for the first strong
+    # repeating period in each 50 ms frame, avoiding octave multiples.
+    if len(mono) < RATE//4:
+        return 0.
+    x = mono[:len(mono)//6*6].reshape(-1, 6).mean(axis=1)
+    hz = RATE//6
+    size = hz//20
+    frames = np.lib.stride_tricks.sliding_window_view(x, size)[::hz//50]
+    frames = frames - frames.mean(axis=1, keepdims=True)
+    power = np.mean(frames**2, axis=1)
+    frames = frames[power > max(1e-6, np.percentile(power, 90)*.018)]
+    if len(frames) < 7:
+        return 0.
+    corr = np.fft.irfft(np.abs(np.fft.rfft(frames, n=1024))**2)[:, :hz//65+1]
+    energy = np.pad(np.cumsum(frames**2, axis=1), ((0, 0), (1, 0)))
+    lags = np.arange(corr.shape[1])
+    norm = energy[:, size-lags] + energy[:, -1:] - energy[:, lags]
+    score = 2*corr / np.maximum(norm, 1e-8)
+    peaks = (score[:, 1:-1] > score[:, :-2]) & (score[:, 1:-1] >= score[:, 2:])
+    peaks[:, :hz//420] = False
+    scores = np.where(peaks, score[:, 1:-1], 0.)
+    best = scores.max(axis=1)
+    reliable = best > .64
+    if reliable.sum() < max(6, .28*len(frames)):
+        return 0.
+    periods = 1 + np.argmax(scores >= best[:, None]*.89, axis=1)[reliable]
+    return float(np.median(hz/periods))
+
+def performances(lines, speech):
+    """Keep the sound of a particular turn separate from the actor's identity."""
+    result = []
+    levels = defaultdict(list)
+    for line in lines:
+        a, b = line.bounds
+        overlap = any(x.speaker != line.speaker and x.start < line.end and line.start < x.end
+                      for x in lines)
+        clip = speech[a:b].mean(axis=1)
+        if overlap or len(clip) < RATE*.35:
+            result.append((0., None))
+            continue
+        step = RATE//50
+        power = np.add.reduceat(clip**2, np.arange(0, len(clip), step))/step
+        active = power[power > max(1e-5, power.max()*.01)]
+        if len(active) < 12 or len(active) < .3*len(power):
+            result.append((0., None))
+            continue
+        level = float(10*np.log10(np.median(active)))
+        levels[line.speaker].append(level)
+        whispered = line.tone == "whisper" or line.delivery == "whispered"
+        result.append((0. if whispered else pitch_hz(clip), level))
+    baselines = {k: float(np.median(v)) for k, v in levels.items()}
+    return tuple(Performance(hz, 0. if level is None else level-baselines[line.speaker])
+                 for line, (hz, level) in zip(lines, result))
+
+
+def tune_pitch(take, hz):
+    """Nudge a clear mismatch, keeping formants, consonants and timing intact."""
+    if not hz:
+        return take
+    actual = pitch_hz(take)
+    if not actual:
+        return take
+    delta = 12*np.log2(hz/actual)
+    # Never chase an octave error or flatten the performance to a single note.
+    if not 1.2 <= abs(delta) <= 8:
+        return take
+    factor = 2**(np.clip(delta*.5, -1.5, 1.5)/12)
+    pad = RATE//5
+    command = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-loglevel", "error",
+               "-threads", "1", "-filter_threads", "1", "-f", "f32le", "-ar", str(RATE),
+               "-ac", "1", "-i", "pipe:0", "-af", f"rubberband=pitch={factor:.6f}:formant=preserved",
+               "-f", "f32le", "pipe:1"]
+    try:
+        raw = subprocess.check_output(command, input=np.pad(take, pad).astype("<f4").tobytes(),
+                                      stderr=subprocess.DEVNULL, timeout=30,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        tuned = np.frombuffer(raw, "<f4")[pad:pad+len(take)].copy()
+        check_coverage(take, tuned)
+        measured = pitch_hz(tuned)
+        if measured and abs(np.log2(hz/measured)) < abs(delta/12):
+            return tuned
+    except (OSError, subprocess.SubprocessError, MediaError, ValueError):
+        # Some FFmpeg distributions omit Rubber Band. Keep the validated take.
+        pass
+    return take
+
+
+def apply_delivery(stereo, line, performance):
+    """Restore modest differences between turns after per-take normalization."""
+    level = np.clip(performance.relative_db*.35, -2., 2.)
+    if line.delivery in ("soft", "whispered"):
+        level = min(level, -1.5)
+    elif line.delivery == "raised":
+        level = max(level, 1.5)
+    slope = {"building": 2., "fading": -2.}.get(line.delivery, 0.)
+    if not slope and not level:
+        return
+    db = np.linspace(level-slope, level+slope, len(stereo), dtype="f")
+    stereo *= np.power(10., db[:, None]/20)
+    peak = np.max(np.abs(stereo))
+    if peak > .93:
+        stereo *= .93/peak
 
 
 class Encoder:
@@ -214,9 +343,21 @@ class Converter(Encoder):
             raise MediaError(BAD_TAKE)
         result = [None] * len(lines)
         for actor, ref in refs.items():
-            target = targets[actor] if targets and actor in targets else self.encode(ref)
-            strength = .95 if len(ref) >= 2*RATE else .85
             pending = [i for i, line in enumerate(lines) if line.speaker == actor]
+            if targets and actor in targets:
+                target = targets[actor]
+            elif weak_reference(ref):
+                # Keep the already approved base performance when the separator
+                # only retained breath or music. Do not borrow another actor.
+                for i in pending:
+                    check_coverage(takes[i], takes[i])
+                    result[i] = takes[i]
+                continue
+            else:
+                target = self.encode(ref)
+            # Short samples encode the room and breath as well as the voice.
+            # Ease into the transfer instead of forcing those artifacts on every vowel.
+            strength = float(np.interp(len(ref)/RATE, [.45, 1., 2., 4.], [.55, .68, .84, .92]))
             while pending:
                 batch, size = [], 0
                 while pending and size < 10*RATE and len(batch) < 8:

@@ -46,9 +46,24 @@ class Line:
     register: str = ""
     compact: str = ""
     voice_family: str = "uncertain"
+    delivery: str = ""
 
     @property
     def spoken(self):
+        if self.delivery:
+            # Only combine reviewed, enumerated instructions. Never put free-form
+            # model directions into a speech request.
+            if self.delivery not in gemini.DELIVERIES or self.tone not in TONES:
+                raise MediaError("Ձայնի ցուցումը սխալ է։")
+            emotion = {"neutral": "", "whisper": "", "happy": "joyful",
+                       "teasing": "playful", "restrained": "restrained"}.get(self.tone, self.tone)
+            style = {"plain": "", "soft": "softly", "whispered": "whispering",
+                     "raised": "raised voice", "building": "growing intensity",
+                     "fading": "trailing off", "dry": "deadpan"}[self.delivery]
+            if self.tone == "whisper":
+                style = "whispering"
+            tag = ", ".join(x for x in (emotion, style) if x)
+            return (f"[{tag}] " if tag else "") + self.translation
         delivery = {"serious": "serious, understated", "warm": "warmly, conversational",
                     "teasing": "gently teasing", "whisper": "soft whisper"}.get(self.tone, self.tone)
         return ("" if self.tone == "neutral" else f"[{delivery}] ") + self.translation
@@ -223,7 +238,7 @@ def parse_lines(data, duration_ms):
             raise MediaError("Թարգմանված տողերը ստուգումը չանցան։ Fish-ին ոչինչ չի ուղարկվել։")
         rows.append((index, Line(sp, a, b, src.strip(), dst.strip(), tone,
                                  row.get("register", ""), row.get("short", ""),
-                                 row.get("voice_family", "uncertain"))))
+                                 row.get("voice_family", "uncertain"), row.get("delivery", ""))))
     lines = normalize_timeline(rows, duration_ms)
     if sum(len(x.spoken.encode()) for x in lines) > MAX_TEXT:
         raise MediaError("Տեքստը գերազանցեց Economy-ի ծախսի սահմանը։ Ուղարկիր կարճ հատված։")
@@ -314,7 +329,7 @@ def join_fragments(lines):
 
 
 async def analyze(client, key, audio, language, duration_ms, *, journal=None, prefix="", stage=None,
-                  speech=None, cinema=False):
+                  speech=None, cinema=False, context=()):
     async def call(url, body):
         if stage:
             fraction, label = {gemini.TRANSCRIBE: (.12, "Ճանաչում եմ խոսքը"),
@@ -351,7 +366,8 @@ async def analyze(client, key, audio, language, duration_ms, *, journal=None, pr
             # utterance from a weak stem or let a long trailing pause inflate it.
             estimate = max(heard, min(length, len(line.original.split())*260), 350)
             timing.append(min(length, estimate) if heard else length)
-    translated = await gemini.translate(call, clock, LANG[language], audio, timing=timing, cinema=cinema)
+    translated = await gemini.translate(call, clock, LANG[language], audio, timing=timing,
+                                        cinema=cinema, context=context)
     return parse_lines(translated, duration_ms)
 
 

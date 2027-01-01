@@ -51,6 +51,96 @@ class DialogueCuts(unittest.TestCase):
 
 
 class Cinema(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_reply_has_separate_emotion_and_delivery(self):
+        rows = [dict(r, speaker=1, original="Why?", translation="Ինչո՞ւ։", tone="angry")
+                for r in ROWS]
+        data = json.loads(draft_reply(rows).payload)
+        part = data["candidates"][0]["content"]["parts"][0]
+        reviewed = [dict(item, register="low", actor=1, voice_family="masculine", delivery=style)
+                    for item, style in zip(json.loads(part["text"]), ("soft", "building"))]
+        part["text"] = json.dumps(reviewed)
+        context = (dict(original="I quit.", translation="Գնում եմ։"),)
+        with patch.object(economy, "request", side_effect=[speech_reply(rows).payload,
+                          draft_reply(rows).payload, json.dumps(data).encode()]) as post:
+            lines = await economy.analyze(None, "key", b"audio", "hy", 5000, cinema=True, context=context)
+        self.assertEqual(post.await_count, 3)
+        for call in post.await_args_list[1:]:
+            prompt = call.kwargs["json"]["contents"][0]["parts"][0]["text"]
+            self.assertIn("Գնում եմ։", prompt)
+            self.assertEqual(json.loads(prompt.splitlines()[-1])[1]["repeat_of"], 0)
+        self.assertEqual(json.loads(prompt.splitlines()[-1])[0]["draft_tone"], "angry")
+        first, second = cinema.inputs_for(lines)
+        self.assertEqual(first["voice_id"], second["voice_id"])
+        self.assertEqual(first["text"], "[angry, softly] Ինչո՞ւ։")
+        self.assertEqual(second["text"], "[angry, growing intensity] Ինչո՞ւ։")
+        self.assertIn("whispering", economy.replace(lines[0], delivery="whispered", tone="sad").spoken)
+        self.assertIn("joyful", economy.replace(lines[0], tone="happy").spoken)
+        reviewed[0]["delivery"] = "plain] [inject"
+        part["text"] = json.dumps(reviewed)
+        self.assertFalse(gemini.drafts(json.dumps(data), {0, 1}, cinema=True))
+
+    def test_prior_context_ends_after_silence_and_excludes_actor_ids(self):
+        lines = economy.parse_lines(ROWS, 5000)
+        scene = cinema.Scene(Path("x"), economy.Plan(lines, "hy", {}, None, "", ""), [], None)
+        parts = [(0, 16000, scene)]
+        self.assertEqual(cinema.previous_dialogue(parts),
+                         (dict(original=lines[-1].original, translation=lines[-1].translation),))
+        self.assertFalse(cinema.previous_dialogue(parts + [(16000, 20000, Path("silence.wav"))]))
+        self.assertFalse(cinema.previous_dialogue([]))
+
+    def test_ordinary_reference_wins_over_a_shout_when_long_enough(self):
+        lines = economy.parse_lines([dict(ROWS[0], tone="angry", delivery="raised"),
+                                     dict(ROWS[1], speaker=1)], 5000)
+        speech = signal(5, 130)
+        speech[:RATE*2] = signal(2, 240)*2
+        ref = cinema_voice.references(lines, speech, np.zeros_like(speech))[1]
+        self.assertAlmostEqual(cinema_voice.pitch_hz(ref), 130, delta=3)
+        self.assertLess(len(ref), 2.2*RATE)
+
+    def test_separator_residue_keeps_approved_base_voice_and_discloses_it(self):
+        lines = economy.parse_lines([dict(ROWS[0], register="low")], 5000)
+        take = signal(1, 160)[:, 0]
+        residue = signal(1, 3800)[:, 0]
+        self.assertTrue(cinema_voice.weak_reference(residue))
+        self.assertFalse(cinema_voice.weak_reference(take))
+        converter = object.__new__(cinema_voice.Converter)
+        converter.encode = Mock(side_effect=AssertionError("invalid reference reached encoder"))
+        result = converter.transfer(lines, {1: residue}, [take])
+        self.assertIs(result[0], take)
+        plan = economy.Plan(lines, "hy", {1: residue}, None, "test", "")
+        scene = cinema.Scene(Path("x"), plan, cinema.inputs_for(lines), None, weak_speakers=(1,))
+        self.assertIn("հիմնական ձայնը", scene.preview())
+        movie = cinema.Movie(Path("x"), 5000, [(0, 5000, scene)])
+        self.assertIn("հիմնական ձայնը", movie.preview())
+
+    def test_actor_dynamics_exclude_overlap_and_keep_quiet_endings(self):
+        lines = economy.parse_lines([ROWS[0], dict(ROWS[1], speaker=1)], 5000)
+        speech = signal(5, 130)
+        speech[:round(2.1*RATE)] *= .3
+        soft, loud = cinema_voice.performances(lines, speech)
+        self.assertLess(soft.relative_db, 0)
+        self.assertGreater(loud.relative_db, 0)
+        self.assertAlmostEqual(loud.hz, 130, delta=3)
+        before = signal(1)
+        after = before.copy()
+        cinema_voice.apply_delivery(after, economy.replace(lines[1], delivery="building"), loud)
+        self.assertGreater(after[-RATE//4:].std(), after[:RATE//4].std())
+        self.assertGreater(after[:RATE//4].std(), before.std()*.7)
+        overlap = economy.replace(lines[0], speaker=2)
+        self.assertFalse(any(p.hz for p in cinema_voice.performances((overlap, lines[0]), speech)))
+        self.assertEqual(cinema_voice.pitch_hz(np.zeros(RATE, "f")), 0.)
+        whispered = economy.replace(lines[0], delivery="whispered")
+        self.assertEqual(cinema_voice.performances([whispered], speech)[0].hz, 0.)
+
+    def test_pitch_guard_keeps_valid_audio_on_unsupported_filter_or_octave_error(self):
+        take = signal(1, 130)[:, 0]
+        with patch.object(cinema_voice.subprocess, "check_output", side_effect=OSError) as cmd:
+            for hz in (0, 130, 260):
+                self.assertIs(cinema_voice.tune_pitch(take, hz), take)
+            cmd.assert_not_called()
+            self.assertIs(cinema_voice.tune_pitch(take, 160), take)
+            cmd.assert_called_once()
+
     def test_cast_by_timbre_not_shouted_pitch_and_keep_voice_on_retake(self):
         first = economy.Line(1, 0, 1000, "A", "Հիմա։", "urgent", "high", "Բա։", "masculine")
         second = economy.replace(first, speaker=2, start=1000, end=2000, register="mid_high")
@@ -109,6 +199,26 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
             self.assertIs(first.targets[2], second.targets[1])
             self.assertIs(first.targets[1], second.targets[2])
             np.testing.assert_array_equal(ambiguous.targets[1], a+b)
+
+    def test_clear_long_pair_uses_better_reference_but_competing_voices_stay_distinct(self):
+        a, b, c = np.eye(3)
+        better = a*.73 + b*.68
+        lines = economy.parse_lines([dict(row, register="low") for row in ROWS], 5000)
+        with TemporaryDirectory() as tmp, patch.object(cinema_voice, "Encoder") as encoder:
+            parts = []
+            for i, count in enumerate((1, 1, 2)):
+                refs = {k+1: signal(i+2)[:, 0] for k in range(count)}
+                plan = economy.Plan(lines[:count], "hy", refs, signal(1), "test", "")
+                scene = cinema.Scene(Path(tmp)/f"{i}.wav", plan, cinema.inputs_for(plan.lines), None)
+                cinema.offload(scene)
+                parts.append((i, 1, scene))
+            encoder.return_value.encode.side_effect = [a, better, a+.1*b, a+.1*c]
+            cinema.cast_movie(parts)
+            first, second, competing = [s for _, _, s in parts]
+            self.assertIs(first.targets[1], better)
+            self.assertIs(second.targets[1], better)
+            for target in competing.targets.values():
+                self.assertIsNot(target, better)
             self.assertIsNone(first.plan.bed)
 
     async def test_collapsed_countdown_fails_before_translation_and_synthesis(self):
@@ -335,7 +445,7 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
             src = folder / "source.mp4"
             src.write_bytes(b"fixture")
             lines = economy.parse_lines([dict(row, register="low") for row in ROWS], 5000)
-            def prepare(path, wav, key, stage):
+            def prepare(path, wav, key, stage, *, context):
                 plan = economy.Plan(lines, "hy", {1: signal(1), 2: signal(1)}, signal(1), "test", "")
                 return cinema.Scene(path, plan, cinema.inputs_for(lines), None)
             progress = AsyncMock()
