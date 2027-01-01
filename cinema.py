@@ -83,7 +83,10 @@ def slices(segments, inputs, frames):
                 not all(type(t) in (float, int) and 0 <= t <= 300 and math.isfinite(t) for t in times)):
             raise MediaError(BAD_DIALOGUE)
         a, b = (round(t*RATE) for t in times)
-        if ((spans and a < spans[-1][1]) or b > frames+RATE*.05
+        # The last reported cue can include encoder padding past the decoded
+        # MP3. Bound this tolerance to the final cue and retain every sample.
+        tolerance = round(RATE*.1) if i == len(inputs)-1 else 0
+        if ((spans and a < spans[-1][1]) or b > frames+tolerance
                 or not RATE*.09 <= min(b, frames)-a <= RATE*25):
             raise MediaError(BAD_DIALOGUE)
         spans.append((a, min(b, frames)))
@@ -219,6 +222,20 @@ async def prepare_scene(src, wav, gemini_key, stage):
     return Scene(src, plan, inputs_for(lines), journal)
 
 
+def preview_fit(plan, i, pcm, folder):
+    """Borrow nearby pauses for a full spoken line without clipping its last word."""
+    line = plan.lines[i]
+    a, b = line.bounds
+    left = max([0, a-round(.25*RATE)] + [x.bounds[1] for x in plan.lines if x.end <= line.start])
+    right = min([len(plan.bed), b+round(.9*RATE)] + [x.bounds[0] for x in plan.lines if x.start >= line.end])
+    need = min(len(pcm), max(b-a, round(len(pcm)/1.15)))
+    start = max(left, min(a, right-need))
+    room = min(len(plan.bed)-start, max(right-start, need))
+    audio = economy.fit_pcm(pcm, folder, i, room, (), len(line.translation.split()), line.tone,
+                            max_tempo=1.22)
+    return start, audio
+
+
 def mix(scene):
     plan = scene.plan
     track = np.zeros_like(plan.bed)
@@ -233,8 +250,10 @@ def mix(scene):
                                          economy.extra_room(plan, i),
                                          max_tempo=1.13 if line.compact else 1.2)
             except economy.TightSlot:
-                long_lines.append(i)
-                continue
+                if os.getenv("CINEMA_PREVIEW_FIT") != "1":
+                    long_lines.append(i)
+                    continue
+                a, fitted = preview_fit(plan, i, pcm, Path(tmp))
             if a+len(fitted) > len(track) or not np.isfinite(fitted).all():
                 raise MediaError(cinema_voice.BAD_TAKE)
             track[a:a+len(fitted)] += fitted

@@ -22,6 +22,25 @@ from test_economy import ROWS, KEYS, FakeReply, draft_reply, speech_reply, signa
 
 
 class Cinema(unittest.IsolatedAsyncioTestCase):
+    def test_only_small_trailing_mp3_padding_can_be_clamped(self):
+        items = [dict(voice_id="actor")]
+        last = dict(voice_id="actor", dialogue_input_index=0, start_time_seconds=27.2, end_time_seconds=28.56)
+        frames = round(RATE * 28.48)
+        self.assertEqual(cinema.slices([last], items, frames), [(round(RATE*27.2), frames)])
+        with self.assertRaises(MediaError):
+            cinema.slices([dict(last, end_time_seconds=28.65)], items, frames)
+
+    def test_preview_borrows_pause_without_trimming_the_recording(self):
+        lines = economy.parse_lines([dict(ROWS[0], start_ms=400, end_ms=700),
+                                     dict(ROWS[1], start_ms=1800, end_ms=2700)], 3000)
+        plan = economy.Plan(lines, "hy", {}, signal(3), "test", "")
+        pcm = signal(.75)
+        with TemporaryDirectory() as tmp:
+            start, fitted = cinema.preview_fit(plan, 0, pcm, Path(tmp))
+        self.assertEqual(start, lines[0].bounds[0])
+        self.assertLess(start+len(fitted), lines[1].bounds[0])
+        self.assertGreater(len(fitted), .70*RATE)
+
     async def test_standard_voices_and_plan_refusal(self):
         lines = economy.parse_lines([dict(row, register="mid_high") for row in ROWS], 5000)
         with patch.dict(cinema.os.environ, CINEMA_STANDARD_VOICES="1"):
