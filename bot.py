@@ -644,7 +644,7 @@ def handlers(cfg, queue=None):
     return router
 
 
-def cinema_router(cfg, queue, root, *, enabled=False):
+def cinema_router(cfg, queue, root, *, enabled=False, recovered=None):
     """An optional private preview, independent of Stars orders and the paid shop."""
     import cinema
     import checkpoints
@@ -673,6 +673,16 @@ def cinema_router(cfg, queue, root, *, enabled=False):
         pending = (token, step, item)
         timeout = asyncio.get_running_loop().call_later(600, clear)
         return keyboard(token, [(label, step)])
+
+    @router.message(owner, Command("resume"), lambda _: recovered is not None)
+    async def recover(message: Message):
+        nonlocal recovered, directory
+        if queue.busy or pending or not cfg.can_pay(cfg.owner):
+            return
+        directory, scene = recovered
+        recovered = None
+        menu = offer("voice", scene, "Հաստատում եմ · Ձայնավորել")
+        await message.answer("Պահված թարգմանություն · ստանդարտ ձայներով\n" + scene.preview(), reply_markup=menu)
 
     @router.message(owner, Command("cinema", "normal"))
     @router.message(owner, lambda _: enabled, Command("start", "help", "dub"))

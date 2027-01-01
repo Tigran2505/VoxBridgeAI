@@ -22,6 +22,40 @@ from test_economy import ROWS, KEYS, FakeReply, draft_reply, speech_reply, signa
 
 
 class Cinema(unittest.IsolatedAsyncioTestCase):
+    async def test_standard_voices_and_plan_refusal(self):
+        lines = economy.parse_lines([dict(row, register="mid_high") for row in ROWS], 5000)
+        with patch.dict(cinema.os.environ, CINEMA_STANDARD_VOICES="1"):
+            group = cinema.inputs_for(lines)
+            self.assertEqual(group[0]["voice_id"], cinema.STANDARD_VOICES["mid_high"][0])
+        reply = FakeReply(b'{"detail":{"code":"paid_plan_required","message":"secret"}}', 402)
+        with patch("aiohttp.ClientSession.post", return_value=reply) as send:
+            async with economy.client() as session:
+                with self.assertRaisesRegex(checkpoints.Rejected, "վճարովի պլան") as err:
+                    await economy.post(session, cinema.ENDPOINT, "ElevenLabs", 100, json={})
+                self.assertNotIn("secret", str(err.exception))
+                send.assert_called_once()
+
+    async def test_owner_recovered_preview_needs_separate_confirmation(self):
+        owner = dict(id=7, first_name="Test", is_bot=False)
+        dp = Dispatcher()
+        with TemporaryDirectory() as tmp, patch.object(cinema, "render") as render:
+            restored = TemporaryDirectory(dir=tmp)
+            scene = Mock(preview=lambda: "Preview")
+            dp.include_router(bot.cinema_router(bot.Settings(7, "test", True, None), bot.Queue(), Path(tmp),
+                                                 enabled=True, recovered=(restored, scene)))
+            async with Bot("123:fake") as api:
+                api.session.make_request = AsyncMock()
+                for i, uid in enumerate((9, 7, 7)):
+                    msg = {"message_id": i+1, "date": 1730000000, "chat": {"id": uid, "type": "private"},
+                           "from": dict(owner, id=uid), "text": "/resume"}
+                    await dp.feed_update(api, Update(update_id=i, message=msg))
+                api.session.make_request.assert_awaited_once()
+                reply = api.session.make_request.await_args.args[1]
+                self.assertEqual(reply.chat_id, 7)
+                self.assertIn("Preview", reply.text)
+                render.assert_not_called()
+                await dp.emit_shutdown()
+
     def test_clipped_last_word_stays_with_its_speaker(self):
         def cue(speaker, start, end, text):
             return dict(speaker=speaker, start_ms=start, end_ms=end, original=text)

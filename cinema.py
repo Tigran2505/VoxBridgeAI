@@ -30,10 +30,17 @@ VOICES = {
     "mid_high": ("OZ0L6eISlOejga3XjDFt", "QtY3JBOUKEB5xzrRfOKc"),
     "high": ("g7LVvkPWALzPxOQbF6OE", "WQP7cQUF5aAS6Axh5yaa"),
 }
+STANDARD_VOICES = {
+    "low": ("nPczCjzI2devNBz1zQrb", "pNInz6obpgDQGcFmaJgB"),
+    "mid_low": ("CwhRBWXzGAHq8TQ4Fs17", "JBFqnCBsd6RMkjVDRZzb"),
+    "mid_high": ("pFZP5JQG7iQjIQuC4Bku", "EXAVITQu4vr4xnSDxMaL"),
+    "high": ("FGY2WhTYpPnrIDTdsKH5", "cgSgspJ2msm6clMCkdW9"),
+}
 BAD_DIALOGUE = "ElevenLabs-ի ձայնը կամ տողերի ժամանակները թերի են։ Նոր հարցում չեմ ուղարկի։"
 
 
 def inputs_for(lines):
+    pool_by_pitch = STANDARD_VOICES if os.getenv("CINEMA_STANDARD_VOICES") == "1" else VOICES
     votes = defaultdict(Counter)
     for line in lines:
         votes[line.speaker][line.register] += line.end-line.start
@@ -43,7 +50,7 @@ def inputs_for(lines):
         pitch = registers.most_common(1)[0][0]
         if pitch not in VOICES:
             raise MediaError("Չհաջողվեց որոշել խոսողի ձայնը։")
-        pool = VOICES[pitch]
+        pool = pool_by_pitch[pitch]
         chosen[speaker] = pool[count[pitch] % len(pool)]
         count[pitch] += 1
     return [{"voice_id": chosen[line.speaker], "text": line.spoken} for line in lines]

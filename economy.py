@@ -259,6 +259,19 @@ async def post(client, endpoint, provider, cap, **options):
                                         "Փորձիր մի փոքր ուշ։")
             if response.status == 429:
                 raise checkpoints.Rejected(f"{provider} · Հարցումների սահմանը լրացել է։")
+            if response.status == 402 and provider == "ElevenLabs":
+                error = bytearray()
+                async for chunk in response.content.iter_chunked(4096):
+                    if len(error)+len(chunk) > 4096:
+                        break
+                    error.extend(chunk)
+                try:
+                    reason = json.loads(error)["detail"]["code"]
+                except (TypeError, KeyError, ValueError, RecursionError):
+                    reason = None
+                if reason == "paid_plan_required":
+                    raise checkpoints.Rejected(
+                        "ElevenLabs · HTTP 402 · Այս տարբերակի համար վճարովի պլան է պահանջվում։")
             if response.status != 200:
                 note = {400: "Ստուգիր մոդելը և ձևաչափը։", 401: "Ստուգիր բանալին։",
                         402: "Ստուգիր մնացորդը։", 403: "Ստուգիր հասանելիությունն ու բանալին։"
