@@ -108,9 +108,7 @@ async def fetch_link(text, folder):
     return src
 
 
-async def receive(bot, message, link, folder):
-    if link:
-        return await fetch_link(link, folder)
+def attachment(message, local):
     item = message.video or message.audio or message.document
     suffix = TYPES.get(item.mime_type) if item else None
     if item and not suffix and item.mime_type in (None, "application/octet-stream"):
@@ -123,9 +121,16 @@ async def receive(bot, message, link, folder):
         raise MediaError(TOO_LONG)
     if not 0 < item.file_size <= MAX_SOURCE:
         raise MediaError("Ընտրիր մինչև 2 ԳԲ ֆայլ։")
-    local = bot.session.api.is_local
     if not local and item.file_size > MAX_BYTES:
         raise MediaError(CLOUD_LIMIT)
+    return item, suffix
+
+
+async def receive(bot, message, link, folder):
+    if link:
+        return await fetch_link(link, folder)
+    local = bot.session.api.is_local
+    item, suffix = attachment(message, local)
     src = folder / ("source" + suffix)
     if local:
         # In local mode getFile itself waits for the download. Bot.download's

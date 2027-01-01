@@ -13,6 +13,7 @@ import bot
 import checkpoints
 import cinema
 import cinema_voice
+import longform
 import economy
 import gemini
 from media import MediaError
@@ -21,6 +22,48 @@ from test_economy import ROWS, KEYS, draft_reply, speech_reply, signal
 
 
 class Cinema(unittest.IsolatedAsyncioTestCase):
+    async def test_local_telegram_two_gb_boundary_and_cloud_limit(self):
+        item = Mock(mime_type="video/mp4", file_size=2_000_000_000, duration=10800)
+        message = Mock(video=item)
+        self.assertEqual(longform.attachment(message, True), (item, ".mp4"))
+        with self.assertRaisesRegex(MediaError, "19"):
+            longform.attachment(message, False)
+        item.file_size += 1
+        with self.assertRaisesRegex(MediaError, "2 ԳԲ"):
+            longform.attachment(message, True)
+        item.file_size = 5000
+        item.duration = 10801
+        with self.assertRaisesRegex(MediaError, "3 ժամ"):
+            longform.attachment(message, True)
+
+    async def test_long_movie_keeps_rendered_audio_when_another_section_needs_approval(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            src = folder / "source.mp4"
+            src.write_bytes(b"fixture")
+            lines = economy.parse_lines([dict(row, register="low") for row in ROWS], 5000)
+            def prepare(path, wav, key, stage):
+                plan = economy.Plan(lines, "hy", {1: signal(1), 2: signal(1)}, signal(1), "test", "")
+                return cinema.Scene(path, plan, cinema.inputs_for(lines), None)
+            progress = AsyncMock()
+            with patch.object(cinema_voice, "verify"), patch.object(longform, "probe", return_value=121000), \
+                    patch.object(longform, "cut", side_effect=lambda src, wav, *_: wav.write_bytes(b"x")), \
+                    patch.object(cinema, "prepare_scene", side_effect=prepare) as analyze:
+                movie = await cinema.prepare(src, "test", progress)
+            self.assertIsInstance(movie, cinema.Movie)
+            self.assertEqual(analyze.await_count, 3)
+            self.assertTrue(all(part.plan.bed is None for _, _, part in movie.sections))
+            self.assertLess(len(movie.preview()), 4096)
+            a, b, c = [folder/name for name in ("a.wav", "b.wav", "c.wav")]
+            with patch.object(cinema, "render", side_effect=[a, cinema.RetakeNeeded(), b, c]) as dub, \
+                    patch.object(cinema, "assemble", return_value=[src]):
+                with self.assertRaises(cinema.RetakeNeeded):
+                    await cinema.render_movie(movie, "test", progress)
+                self.assertEqual(movie.sections[0][2], a)
+                self.assertEqual(await cinema.render_movie(movie, "test", progress), [src])
+                self.assertEqual(dub.await_count, 4)
+                self.assertEqual([x[2] for x in movie.sections], [a, b, c])
+
     async def test_complete_scene_is_reviewed_and_each_actor_keeps_one_voice(self):
         rows = [dict(ROWS[0], translation="Դու եկա՞ր։"), dict(ROWS[1], translation="Ո՞ւր ես։")]
         draft = draft_reply(rows).payload
@@ -113,7 +156,7 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
         video = dict(msg, video=dict(file_id="f", file_unique_id="g", mime_type="video/mp4",
                                      file_size=9000, duration=30, width=144, height=96))
         with TemporaryDirectory() as tmp, patch.object(bot.eco_config, "load", return_value=KEYS), \
-                patch.object(bot, "materialize", new_callable=AsyncMock), \
+                patch("longform.receive", new_callable=AsyncMock), \
                 patch.object(cinema, "prepare", new_callable=AsyncMock) as prepare, \
                 patch.object(cinema, "render", new_callable=AsyncMock) as render, \
                 patch.object(bot, "upload_result", new_callable=AsyncMock) as upload:

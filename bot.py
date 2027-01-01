@@ -648,6 +648,7 @@ def cinema_router(cfg, queue, root, *, enabled=False):
     """An optional private preview, independent of Stars orders and the paid shop."""
     import cinema
     import checkpoints
+    import longform
 
     router = Router()
     owner = (F.chat.type == ChatType.PRIVATE) & (F.from_user.id == cfg.owner)
@@ -674,7 +675,7 @@ def cinema_router(cfg, queue, root, *, enabled=False):
 
     @router.message(owner, Command("cinema", "normal"))
     @router.message(owner, lambda _: enabled, Command("start", "help", "dub"))
-    async def enter(message: Message):
+    async def enter(message: Message, bot: Bot):
         nonlocal enabled
         if queue.busy:
             await message.answer("Մեկ այլ ֆայլ է մշակվում։")
@@ -688,17 +689,23 @@ def cinema_router(cfg, queue, root, *, enabled=False):
             await message.answer("Ստուգիր սեփականատիրոջ և Cinema-ի բանալիների կարգավորումները։")
             return
         enabled = True
-        await message.answer("🎬 Հայերեն · Cinema\nՈւղարկիր անգլերեն MP4՝ մինչև 2 րոպե և 19 ՄԲ։ "
+        limit = "2 ԳԲ" if bot.session.api.is_local else "19 ՄԲ"
+        await message.answer(f"🎬 Հայերեն · Cinema\nՈւղարկիր MP4՝ մինչև {limit} և 3 ժամ։ "
+                             "Կարող ես ուղարկել նաև MP4-ի ուղիղ HTTPS հղում՝ մինչև 2 ԳԲ։\n"
                              "Նախ կտեսնես հայերեն տեքստը։ Սովորական ռեժիմ՝ /normal")
 
-    @router.message(owner, lambda _: enabled, F.video | F.document)
-    async def receive(message: Message):
+    @router.message(owner, lambda _: enabled, F.video | F.document | F.text.startswith("https://"))
+    async def receive(message: Message, bot: Bot):
         if queue.busy or not cfg.can_pay(cfg.owner):
             await message.answer("Փորձն այս պահին հասանելի չէ։")
             return
         try:
-            job = parse_file(message)
-            if job.suffix != ".mp4":
+            link = (message.text or "").strip()
+            if link:
+                video_id, url = video_links.parse_link(link)
+                if not video_id and not url.path.lower().endswith(".mp4"):
+                    raise MediaError("Ուղարկիր MP4-ի ուղիղ HTTPS հղում։")
+            elif longform.attachment(message, bot.session.api.is_local)[1] != ".mp4":
                 raise MediaError("Ուղարկիր MP4 տեսանյութ։")
         except MediaError as exc:
             await message.answer(str(exc))
@@ -707,7 +714,7 @@ def cinema_router(cfg, queue, root, *, enabled=False):
             await message.answer("Նախ ավարտիր կամ չեղարկիր նախորդ տեսանյութը։")
             return
         clear()
-        menu = offer("analyze", job, "Ունեմ թույլտվություն · Թարգմանել")
+        menu = offer("analyze", (message, link), "Ունեմ թույլտվություն · Թարգմանել")
         await message.answer("Gemini-ին կուղարկվի ձայնը։ Հաստատիր, որ ունես նյութի օգտագործման ու "
                              "ձայների նմանակման թույլտվություն։ Ձայնավորումը կհաստատես առանձին։",
                              reply_markup=menu)
@@ -734,15 +741,19 @@ def cinema_router(cfg, queue, root, *, enabled=False):
             except TelegramAPIError:
                 pass
 
-        async def deliver(path):
+        async def deliver(files):
             await stage(.97, "Ուղարկում եմ տեսանյութը")
-            try:
-                await upload_result(bot, msg, path, "🎬 Հայերեն · Cinema · AI ձայնավորում · ElevenLabs",
-                                    seconds=MAX_SECONDS, preview=True)
-            except Exception:
-                menu = offer("deliver", path, "Կրկին ուղարկել պատրաստի ֆայլը")
-                await msg.edit_text(DELIVERY_UNCONFIRMED, reply_markup=menu)
-                return
+            paths, start = files
+            for index in range(start, len(paths)):
+                label = "🎬 Հայերեն · Cinema · AI ձայնավորում · ElevenLabs"
+                if len(paths) > 1:
+                    label += f" · {index+1}/{len(paths)}"
+                try:
+                    await upload_result(bot, msg, paths[index], label, seconds=10800, preview=True)
+                except Exception:
+                    menu = offer("deliver", (paths, index), "Կրկին ուղարկել պատրաստի ֆայլը")
+                    await msg.edit_text(DELIVERY_UNCONFIRMED, reply_markup=menu)
+                    return
             await msg.edit_text("Պատրաստ է · 100%")
 
         try:
@@ -757,16 +768,18 @@ def cinema_router(cfg, queue, root, *, enabled=False):
                     raise MediaError("Ստուգիր Gemini-ի բանալին ու փորձերի սահմանը։")
                 await stage(.01, "Ստանում եմ տեսանյութը")
                 directory = TemporaryDirectory(dir=root, prefix="cinema-")
-                src = Path(directory.name) / "scene.mp4"
-                await materialize(bot, item, src)
+                original, link = item
+                src = await longform.receive(bot, original, link, Path(directory.name))
                 scene = await cinema.prepare(src, key, stage)
+                if isinstance(scene, cinema.Movie):
+                    scene.local = bot.session.api.is_local
                 menu = offer("voice", scene, "Հաստատում եմ · Ձայնավորել")
                 await msg.edit_text(scene.preview(), reply_markup=menu)
             else:
                 if action == "voice":
                     reserve(DATABASE, cfg.limit)
                 path = await cinema.render(item, cfg.key, stage)
-                await deliver(path)
+                await deliver((path if isinstance(path, list) else [path], 0))
         except cinema.RetakeNeeded as exc:
             menu = offer("resume", item, "Հաստատում եմ · Միայն կարճ տողերը")
             await msg.edit_text(str(exc), reply_markup=menu)

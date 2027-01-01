@@ -6,6 +6,8 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import math
+import shutil
+import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,8 +16,9 @@ import numpy as np
 import checkpoints
 import cinema_voice
 import economy
-from media import MediaError, extract, ffmpeg
-from stems import RATE, read_pcm
+import longform
+from media import MAX_BYTES, MAX_SECONDS, MediaError, extract, ffmpeg, source_args
+from stems import RATE, read_pcm, save_pcm
 
 ENDPOINT = "https://api.elevenlabs.io/v1/text-to-dialogue/with-timestamps"
 MODEL = "eleven_v4"
@@ -152,20 +155,34 @@ class Scene:
         total = sum(len(item["text"]) for item in self.inputs)
         return (f"{script}\n\n🎙 Eleven v4 · {total} նիշ · {len(list(batches(self.inputs)))} հարցում։ "
                 "Կծախսվեն քո ElevenLabs-ի կրեդիտները։ Կուղարկվի միայն հայերեն տեքստը՝ ձայնի նշումներով։ "
-                "Ձայնի նմանակումը կկատարվի այս համակարգչում։")
+                "Ձայնի նմանակումը կկատարի բոտը։")
 
 
 async def prepare(src, gemini_key, stage):
     await asyncio.to_thread(cinema_voice.verify)
+    duration = await asyncio.to_thread(longform.probe, src)
+    if src.stat().st_size > MAX_BYTES or duration > MAX_SECONDS*1000:
+        return await prepare_movie(src, gemini_key, duration, stage)
     wav, _ = await asyncio.to_thread(extract, src)
+    return await prepare_scene(src, wav, gemini_key, stage)
+
+
+async def prepare_scene(src, wav, gemini_key, stage):
     await stage(.05, "Առանձնացնում եմ խոսքը")
     speech, bed = await asyncio.to_thread(economy.separate, wav)
     audio = economy.mono_wav(speech.mean(axis=1)*.7 + bed.mean(axis=1)*.42)
     path = src.with_name("requests.sqlite3")
     journal = checkpoints.Journal(path, "cinema-v1")
     async with economy.client() as session:
-        lines = await economy.analyze(session, gemini_key, audio, "hy", round(len(speech)*1000/RATE),
-                                      stage=stage, journal=journal, speech=speech, cinema=True)
+        try:
+            lines = await economy.analyze(session, gemini_key, audio, "hy", round(len(speech)*1000/RATE),
+                                          stage=stage, journal=journal, speech=speech, cinema=True)
+        except economy.NoSpeech:
+            if src == wav:
+                clean = await asyncio.to_thread(economy.prepare_bed, bed, speech, (),
+                                                economy.vocal_intervals(speech))
+                await asyncio.to_thread(save_pcm, wav, clean)
+            raise
     lines = economy.align_lines(lines, speech)
     refs = cinema_voice.references(lines, speech, bed)
     windows = tuple(economy.speech_windows(speech[slice(*line.bounds)]) for line in lines)
@@ -197,10 +214,14 @@ def mix(scene):
             track[a:a+len(fitted)] += fitted
     if long_lines:
         scene.shorten(long_lines)
+    if scene.src.suffix == ".wav":
+        return economy.mix_voice(scene.src, plan, track)
     return economy.finish_mix(scene.src, plan, track)
 
 
 async def render(scene, key, stage):
+    if isinstance(scene, Movie):
+        return await render_movie(scene, key, stage)
     indices = [i for i in range(len(scene.inputs)) if i not in scene.voices]
     takes = []
     async with economy.client() as session:
@@ -219,3 +240,117 @@ async def render(scene, key, stage):
     scene.voices.update(zip(indices, voices, strict=True))
     await stage(.89, "Համաժամացնում եմ խոսքը")
     return await asyncio.to_thread(mix, scene)
+
+
+@dataclass
+class Movie:
+    src: Path
+    duration: int
+    sections: list = field(default_factory=list)
+    local: bool = False
+
+    def preview(self):
+        scenes = [s for _, _, s in self.sections if isinstance(s, Scene)]
+        total = sum(len(i["text"]) for s in scenes for i in s.inputs)
+        calls = sum(len(list(batches(s.inputs))) for s in scenes)
+        text = "\n".join(x.translation for s in scenes for x in s.plan.lines)
+        sample = text if len(text) <= 2700 else text[:2650] + "…\n(հատված)"
+        return (f"{sample}\n\n🎙 Eleven v4 · {total} նիշ · {calls} հարցում։ "
+                "Հաստատելով՝ թույլ ես տալիս ամբողջ տեսանյութի հայերեն տողերն ուղարկել "
+                "ElevenLabs և ծախսել քո կրեդիտները։")
+
+
+def offload(scene):
+    """Store the large arrays separately. The in-memory review keeps only dialogue and timing."""
+    plan = scene.plan
+    np.savez(scene.src.with_suffix(".npz"), bed=plan.bed,
+             **{str(k): v for k, v in plan.references.items()})
+    scene.plan = replace(plan, bed=None, references={})
+
+
+def restore(scene):
+    with np.load(scene.src.with_suffix(".npz"), allow_pickle=False) as arrays:
+        refs = {int(k): arrays[k] for k in arrays.files if k != "bed"}
+        scene.plan = replace(scene.plan, bed=arrays["bed"], references=refs)
+
+
+async def prepare_movie(src, gemini_key, duration, stage):
+    movie = Movie(src, duration)
+    for offset, length in longform.spans(duration, longform.ANALYSIS_MS):
+        if shutil.disk_usage(src.parent).free < 1_000_000_000:
+            raise MediaError("Սերվերի սկավառակի վրա տեղը բավարար չէ։")
+        folder = src.parent / f"section-{offset}"
+        folder.mkdir()
+        wav = folder / "audio.wav"
+
+        async def phase(progress, label):
+            await stage(.03 + .41*(offset+length*progress/.4)/duration, label)
+
+        item = wav
+        if await asyncio.to_thread(longform.cut, src, wav, offset, length):
+            try:
+                item = await prepare_scene(wav, wav, gemini_key, phase)
+            except economy.NoSpeech:
+                pass
+            else:
+                await asyncio.to_thread(offload, item)
+                wav.unlink()
+            for name in ("background.wav", "dialogue.wav"):
+                (folder / name).unlink(missing_ok=True)
+        movie.sections.append((offset, length, item))
+    if not any(isinstance(s, Scene) for _, _, s in movie.sections):
+        raise economy.NoSpeech("Հստակ խոսք չգտա։")
+    return movie
+
+
+def assemble(movie):
+    """Keep the video bitstream when a single local upload fits. Bound cloud deliveries."""
+    folder = movie.src.parent
+    if movie.local:
+        out = folder / "Cinema-hy.mp4"
+        with TemporaryDirectory(dir=folder) as tmp:
+            audio = Path(tmp) / "audio.wav"
+            with wave.open(str(audio), "wb") as fp:
+                fp.setparams((2, 2, RATE, 0, "NONE", "not compressed"))
+                for start, size, wav in movie.sections:
+                    longform.append_pcm(fp, wav, start, size)
+            ffmpeg(*source_args(movie.src), "-f", "wav", "-i", audio, "-map", "0:V:0", "-map", "1:a:0",
+                   "-map_metadata", "-1", "-map_chapters", "-1", "-c:v", "copy", "-c:a", "aac",
+                   "-b:a", "128k", "-t", movie.duration/1000, "-movflags", "+faststart", out, timeout=2400)
+        if 100 < out.stat().st_size <= longform.MAX_SOURCE:
+            return [out]
+        out.unlink()
+    outputs = []
+    for i in range(0, len(movie.sections), 5):
+        group = movie.sections[i:i+5]
+        dest = folder / f"Cinema-hy-{len(outputs)+1:02d}.mp4"
+        with TemporaryDirectory(dir=folder) as tmp:
+            audio = Path(tmp) / "audio.wav"
+            with wave.open(str(audio), "wb") as fp:
+                fp.setparams((2, 2, RATE, 0, "NONE", "not compressed"))
+                for start, size, wav in group:
+                    longform.append_pcm(fp, wav, start, size)
+            longform.encode_part(movie.src, audio, dest, group[0][0], sum(x[1] for x in group))
+        outputs.append(dest)
+    return outputs
+
+
+async def render_movie(movie, key, stage):
+    for index, (offset, length, item) in enumerate(movie.sections):
+        if not isinstance(item, Scene):
+            continue
+
+        async def phase(progress, label):
+            await stage(.46 + .46*(offset + length*(progress-.5)/.4)/movie.duration, label)
+
+        await asyncio.to_thread(restore, item)
+        try:
+            wav = await render(item, key, phase)
+        finally:
+            item.plan = replace(item.plan, bed=None, references={})
+        # Subsequent approvals and retries skip every completed section.
+        movie.sections[index] = (offset, length, wav)
+        item.voices.clear()
+        item.src.with_suffix(".npz").unlink()
+    await stage(.94, "Միացնում եմ հատվածները")
+    return await asyncio.to_thread(assemble, movie)
