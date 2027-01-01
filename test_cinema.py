@@ -22,6 +22,134 @@ from test_economy import ROWS, KEYS, FakeReply, draft_reply, speech_reply, signa
 
 
 class Cinema(unittest.IsolatedAsyncioTestCase):
+    def test_cast_by_timbre_not_shouted_pitch_and_keep_voice_on_retake(self):
+        first = economy.Line(1, 0, 1000, "A", "Հիմա։", "urgent", "high", "Բա։", "masculine")
+        second = economy.replace(first, speaker=2, start=1000, end=2000, register="mid_high")
+        third = economy.replace(first, speaker=3, start=2000, end=3000)
+        fourth = economy.replace(first, speaker=4, start=3000, end=4000,
+                                 voice_family="feminine", register="low")
+        lines = (first, second, third, fourth)
+        with patch.dict(cinema.os.environ, CINEMA_STANDARD_VOICES="1"):
+            ids = [item["voice_id"] for item in cinema.inputs_for(lines)]
+            pool = cinema.STANDARD_VOICES
+            self.assertEqual(len(set(ids)), 4)
+            self.assertTrue(set(ids[:3]) <= set(pool["low"]+pool["mid_low"]))
+            self.assertIn(ids[-1], pool["mid_high"])
+            with self.assertRaises(MediaError):
+                cinema.inputs_for([first, economy.replace(fourth, speaker=1)])
+            plan = economy.Plan(lines, "hy", {}, signal(4), "test", "")
+            chosen = cinema.inputs_for(lines, locked={1: pool["low"][1]})
+            scene = cinema.Scene(Path("x"), plan, chosen, None, {0: signal(1)})
+            with self.assertRaises(cinema.RetakeNeeded):
+                scene.shorten([0])
+            self.assertEqual(scene.inputs[0]["voice_id"], pool["low"][1])
+
+    async def test_review_can_split_mistaken_speaker_without_moving_words(self):
+        rows = [dict(row, speaker=1, translation="Լսո՞ւմ ես։") for row in ROWS]
+        raw = json.loads(draft_reply(rows).payload)
+        part = raw["candidates"][0]["content"]["parts"][0]
+        entries = [dict(item, actor=i+1, register="high", voice_family="masculine")
+                   for i, item in enumerate(json.loads(part["text"]))]
+        part["text"] = json.dumps(entries)
+        with patch.object(economy, "request", side_effect=[speech_reply(rows).payload,
+                          draft_reply(rows).payload, json.dumps(raw).encode()]) as post:
+            result = await economy.analyze(None, "key", b"sound", "hy", 5000, cinema=True)
+        self.assertEqual(post.await_count, 3)
+        self.assertEqual([x.speaker for x in result], [1, 2])
+        self.assertEqual([x.start for x in result], [0, 2400])
+        self.assertEqual([x.voice_family for x in result], ["masculine"]*2)
+        entries[0]["actor"] = True
+        part["text"] = json.dumps(entries)
+        self.assertFalse(gemini.drafts(json.dumps(raw), {0, 1}, cinema=True))
+
+    def test_cross_scene_match_follows_acoustics_not_local_speaker_number(self):
+        lines = economy.parse_lines([dict(row, register="low") for row in ROWS], 5000)
+        with TemporaryDirectory() as tmp, patch.object(cinema_voice, "Encoder") as encoder:
+            sections = []
+            for n in range(3):
+                refs = {i: signal(1)[:, 0] for i in (1, 2)}
+                plan = economy.Plan(lines, "hy", refs, signal(1), "test", "")
+                scene = cinema.Scene(Path(tmp)/f"{n}.wav", plan, cinema.inputs_for(lines), None)
+                cinema.offload(scene)
+                sections.append((n, 1, scene))
+            a, b, c = np.eye(3)
+            encoder.return_value.encode.side_effect = [a, b, b+.01*c, a+.01*c, a+b, c]
+            cinema.cast_movie(sections)
+            first, second, ambiguous = [s for _, _, s in sections]
+            self.assertEqual(first.inputs[1]["voice_id"], second.inputs[0]["voice_id"])
+            self.assertIs(first.targets[2], second.targets[1])
+            self.assertIs(first.targets[1], second.targets[2])
+            np.testing.assert_array_equal(ambiguous.targets[1], a+b)
+            self.assertIsNone(first.plan.bed)
+
+    async def test_collapsed_countdown_fails_before_translation_and_synthesis(self):
+        rows = [dict(ROWS[0], original="Eight, seven, six, five, four, three", start_ms=100, end_ms=350)]
+        with patch.object(economy, "request", return_value=speech_reply(rows).payload) as post:
+            with self.assertRaises(economy.InvalidClock):
+                await economy.analyze(None, "key", b"sound", "hy", 5000, cinema=True)
+            post.assert_awaited_once()
+
+    def test_pause_cannot_cover_reply_or_double_book_a_gap(self):
+        lines = economy.parse_lines([dict(ROWS[0], start_ms=0, end_ms=500),
+                                     dict(ROWS[1], start_ms=700, end_ms=1200),
+                                     dict(ROWS[0], start_ms=1200, end_ms=1900)], 2000)
+        plan = economy.Plan(lines, "hy", {}, signal(2), "test", "")
+        with TemporaryDirectory() as tmp:
+            with self.assertRaises(economy.TightSlot):
+                cinema.preview_fit(plan, 0, signal(1.2), Path(tmp))
+            with self.assertRaises(economy.TightSlot):
+                cinema.preview_fit(plan, 1, signal(.8), Path(tmp), occupied=round(.69*RATE))
+
+    def test_silence_and_bleed_cannot_qualify_as_reference(self):
+        lines = economy.parse_lines(ROWS, 5000)
+        speech = signal(5)
+        bed = np.zeros_like(speech)
+        speech[round(.25*RATE):2*RATE] = 0
+        with self.assertRaises(MediaError):
+            cinema_voice.references(lines, speech, bed)
+        speech = signal(5)
+        other = economy.replace(lines[1], start=700, end=1400)
+        a, b = other.bounds
+        speech[a:b] = signal(1, 200)[:b-a]
+        # The other speaker must have a separate clean turn to clone from.
+        with self.assertRaises(MediaError):
+            cinema_voice.references((lines[0], other), speech, bed)
+        speech[slice(*lines[1].bounds)] = signal(2.1, 200)
+        ref = cinema_voice.references((lines[0], other, lines[1]), speech, bed)[1]
+        self.assertTrue(1.2*RATE < len(ref) < 1.4*RATE)
+
+    def test_missing_internal_syllable_cannot_pass_on_global_level(self):
+        take = signal(3)[:, 0]
+        clone = take * .6
+        cinema_voice.check_coverage(take, clone)
+        clone[RATE:RATE+RATE//4] = 0
+        with self.assertRaises(MediaError):
+            cinema_voice.check_coverage(take, clone)
+        take = take.copy()
+        take[RATE:RATE+RATE//4] = 0
+        cinema_voice.check_coverage(take, clone)
+
+    def test_local_repair_keeps_good_take_and_never_reorders_or_rebills(self):
+        converter = object.__new__(cinema_voice.Converter)
+        lines = [economy.Line(1, 0, 1000, "A", "Հա։", "neutral")]*2
+        takes = [signal(1, f)[:, 0] for f in (100, 200)]
+        calls = []
+
+        def render(group, target, strength):
+            calls.append(group)
+            yield group[0]
+            if len(group) > 1:
+                raise MediaError(cinema_voice.BAD_TAKE)
+
+        converter.group = render
+        with patch.object(cinema, "dialogue") as paid:
+            result = converter.transfer(lines, {1: takes[0]}, takes, {1: np.ones(4)})
+        self.assertEqual([len(group) for group in calls], [2, 1])
+        self.assertIs(calls[1][0], takes[1])
+        self.assertIs(result[0], takes[0])
+        self.assertIs(result[1], takes[1])
+        paid.assert_not_called()
+
     def test_only_small_trailing_mp3_padding_can_be_clamped(self):
         items = [dict(voice_id="actor")]
         last = dict(voice_id="actor", dialogue_input_index=0, start_time_seconds=27.2, end_time_seconds=28.56)
@@ -148,11 +276,13 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
             sections = []
             first, second = Mock(spec=cinema.Scene), Mock(spec=cinema.Scene)
             with patch.object(longform, "cut", side_effect=lambda src, wav, *_: wav.write_bytes(b"x")) as cut, \
-                    patch.object(cinema, "offload"), \
+                    patch.object(cinema, "offload"), patch.object(cinema, "cast_movie") as cast, \
                     patch.object(cinema, "prepare_scene", side_effect=[first, checkpoints.Rejected(), second]):
                 with self.assertRaises(checkpoints.Rejected):
                     await cinema.prepare_movie(src, "key", 92000, AsyncMock(), sections=sections)
+                cast.assert_not_called()
                 result = await cinema.prepare_movie(src, "key", 92000, AsyncMock(), sections=sections)
+                cast.assert_called_once_with(result.sections)
                 self.assertEqual([part[2] for part in result.sections], [first, second])
                 self.assertEqual(cut.call_count, 2)
 

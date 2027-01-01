@@ -123,6 +123,7 @@ def beat_target(ms, tone="neutral"):
 
 
 REGISTERS = ("low", "mid_low", "mid_high", "high")
+VOICE_FAMILIES = ("masculine", "feminine", "uncertain")
 
 
 def language_request(rows, language, audio, *, review=False, cinema=False):
@@ -178,13 +179,22 @@ def language_request(rows, language, audio, *, review=False, cinema=False):
                 "after an achievement. Check every number, relationship, proper name and denial against "
                 "the sound. Rehearse each line at conversational speed in its slot. Prefer a shorter "
                 "natural equivalent over rushing. Use a single word for a brief response when appropriate. "
-                "Choose register by the speaker's normal vocal pitch, keeping it stable across all their "
-                "lines. Use tone for emotion, including changes of mood within the scene. No stage directions. "
+                "Audit the supplied speaker labels by listening to the entire scene, including the first "
+                "two turns, offscreen replies and brief interjections. Return actor as a stable integer "
+                "from 1 to 8 per distinct voice. Keep the supplied number unless you hear a clear error. "
+                "Never reuse a number for two different voices. Keep each id and its words intact. "
+                "Choose voice_family for casting from the natural timbre of the voice across turns, "
+                "independent of pitch. Use uncertain if unclear. Do not infer from the character's name. "
+                "A man shouting may sound high and a woman whispering may sound low. Neither should change "
+                "voice family or actor. Choose register by normal pitch within that family. "
+                "Use tone for emotion, including changes of mood within the scene. No stage directions. "
                 "Also give a compact alternative in 'short' for timing repairs. Use fewer spoken syllables "
                 "with the same intent, facts, negation, relationship, voice and emotion. Leave it empty "
                 "if shortening would change the meaning or the main line is already minimal. "
             )
             properties["register"] = {"type": "STRING", "enum": list(REGISTERS)}
+            properties["voice_family"] = {"type": "STRING", "enum": list(VOICE_FAMILIES)}
+            properties["actor"] = {"type": "INTEGER", "minimum": 1, "maximum": MAX_SPEAKERS}
             properties["short"] = {"type": "STRING"}
     else:
         prompt += "Set review true only if a turn has ambiguous meaning, speaker overlap or difficult timing. "
@@ -218,6 +228,13 @@ def drafts(raw, ids, *, cinema=False):
                     if item.get("register") not in REGISTERS:
                         return {}
                     result[index]["register"] = item["register"]
+                    # Older cached reviews have neither field. Never trust a partial recast.
+                    if "actor" in item or "voice_family" in item:
+                        actor, family = item.get("actor"), item.get("voice_family")
+                        if (type(actor) is not int or not 1 <= actor <= MAX_SPEAKERS
+                                or family not in VOICE_FAMILIES):
+                            return {}
+                        result[index].update(speaker=actor, voice_family=family)
                     alt = item.get("short")
                     if (isinstance(alt, str) and 0 < len(alt) <= 480 and not wrong_script(alt)
                             and not any(c in alt for c in "<>[]|")
@@ -259,6 +276,15 @@ async def translate(call, lines, language, audio, *, timing=None, cinema=False):
         corrections = drafts(raw, wanted, cinema=cinema)
         if corrections.keys() != wanted:
             raise MediaError(BAD)
+        if cinema and any("speaker" in d for d in corrections.values()):
+            if not all("speaker" in d for d in corrections.values()):
+                raise MediaError(BAD)
+            # A recast cannot turn two simultaneous actors into one voice.
+            for i, line in enumerate(lines):
+                for j, other in enumerate(lines[:i]):
+                    if (line.speaker != other.speaker and line.start < other.end and other.start < line.end
+                            and corrections[i]["speaker"] == corrections[j]["speaker"]):
+                        raise MediaError(BAD)
         result.update(corrections)
     if armenian and any(wrong_script(item["translation"]) for item in result.values()):
         raise MediaError(BAD)

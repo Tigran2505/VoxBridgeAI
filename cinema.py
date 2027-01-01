@@ -39,20 +39,42 @@ STANDARD_VOICES = {
 BAD_DIALOGUE = "ElevenLabs-ի ձայնը կամ տողերի ժամանակները թերի են։ Նոր հարցում չեմ ուղարկի։"
 
 
-def inputs_for(lines):
+def voice_choices(lines):
+    """Rank compatible voices by timbre first, then pitch within that family."""
     pool_by_pitch = STANDARD_VOICES if os.getenv("CINEMA_STANDARD_VOICES") == "1" else VOICES
     votes = defaultdict(Counter)
+    families = defaultdict(Counter)
     for line in lines:
-        votes[line.speaker][line.register] += line.end-line.start
-    chosen = {}
-    count = Counter()
+        weight = min(line.end-line.start, 3000)
+        votes[line.speaker][line.register] += weight
+        if line.voice_family != "uncertain":
+            families[line.speaker][line.voice_family] += weight
+    choices = {}
     for speaker, registers in votes.items():
         pitch = registers.most_common(1)[0][0]
         if pitch not in VOICES:
             raise MediaError("Չհաջողվեց որոշել խոսողի ձայնը։")
-        pool = pool_by_pitch[pitch]
-        chosen[speaker] = pool[count[pitch] % len(pool)]
-        count[pitch] += 1
+        if len(families[speaker]) > 1:
+            raise MediaError(f"Խոսող {speaker}․ տարբեր տեմբրեր են նշված։ Ձայնավորում չեմ պատվիրել։")
+        lower = ("low", "mid_low")
+        upper = ("mid_high", "high")
+        pair = lower if pitch in lower else upper
+        if families[speaker]:
+            pair = lower if "masculine" in families[speaker] else upper
+        first = 0 if pitch in lower else 1
+        if pitch in pair:
+            first = pair.index(pitch)
+        choices[speaker] = pool_by_pitch[pair[first]] + pool_by_pitch[pair[1-first]]
+    return choices
+
+
+def inputs_for(lines, *, locked=None):
+    chosen = dict(locked or {})
+    count = Counter(chosen.values())
+    for speaker, pool in voice_choices(lines).items():
+        if speaker not in chosen:
+            chosen[speaker] = min(pool, key=lambda voice: count[voice])
+            count[chosen[speaker]] += 1
     return [{"voice_id": chosen[line.speaker], "text": line.spoken} for line in lines]
 
 
@@ -150,6 +172,7 @@ class Scene:
     inputs: list
     journal: checkpoints.Journal
     voices: dict = field(default_factory=dict, repr=False)
+    targets: dict = field(default_factory=dict, repr=False)
 
     def shorten(self, indices):
         lines = list(self.plan.lines)
@@ -161,7 +184,8 @@ class Scene:
             lines[i] = replace(lines[i], translation=lines[i].compact, compact="")
             self.voices.pop(i)
         self.plan = replace(self.plan, lines=tuple(lines))
-        self.inputs = inputs_for(lines)
+        for i in indices:
+            self.inputs[i] = dict(self.inputs[i], text=lines[i].spoken)
         text = "\n".join(f"{i+1} · {lines[i].translation}" for i in indices)
         size = sum(len(self.inputs[i]["text"]) for i in indices)
         raise RetakeNeeded(f"Խոսքը երկար է։ Միայն այս տողերի համար կա կարճ տարբերակ։\n"
@@ -213,24 +237,28 @@ async def prepare_scene(src, wav, gemini_key, stage):
                 await asyncio.to_thread(save_pcm, wav, clean)
             raise
     lines = economy.align_lines(lines, speech)
-    refs = cinema_voice.references(lines, speech, bed)
+    inputs = inputs_for(lines)
+    refs = await asyncio.to_thread(cinema_voice.references, lines, speech, bed)
     windows = tuple(economy.speech_windows(speech[slice(*line.bounds)]) for line in lines)
     vocals = economy.vocal_intervals(speech)
     await stage(.4, "Մաքրում եմ ֆոնային ձայնը")
     backing = await asyncio.to_thread(economy.prepare_bed, bed, speech, lines, vocals)
     plan = economy.Plan(lines, "hy", refs, backing, MODEL, "cinema-v1", windows, vocals, True)
-    return Scene(src, plan, inputs_for(lines), journal)
+    return Scene(src, plan, inputs, journal)
 
 
-def preview_fit(plan, i, pcm, folder):
+def preview_fit(plan, i, pcm, folder, *, occupied=0):
     """Borrow nearby pauses for a full spoken line without clipping its last word."""
     line = plan.lines[i]
     a, b = line.bounds
-    left = max([0, a-round(.25*RATE)] + [x.bounds[1] for x in plan.lines if x.end <= line.start])
-    right = min([len(plan.bed), b+round(.9*RATE)] + [x.bounds[0] for x in plan.lines if x.start >= line.end])
+    # Only borrow empty space. A preceding cue may already have used this pause.
+    earlier = [x.bounds[1] for x in plan.lines[:i]]
+    later = [x.bounds[0] for x in plan.lines[i+1:]]
+    left = max(0, a-round(.25*RATE), min(a, max([occupied, *earlier])))
+    right = min(len(plan.bed), b+round(.9*RATE), max(b, min(later, default=len(plan.bed))))
     need = min(len(pcm), max(b-a, round(len(pcm)/1.15)))
     start = max(left, min(a, right-need))
-    room = min(len(plan.bed)-start, max(right-start, need))
+    room = right-start
     audio = economy.fit_pcm(pcm, folder, i, room, (), len(line.translation.split()), line.tone,
                             max_tempo=1.22)
     return start, audio
@@ -240,6 +268,7 @@ def mix(scene):
     plan = scene.plan
     track = np.zeros_like(plan.bed)
     long_lines = []
+    occupied = 0
     with TemporaryDirectory(dir=scene.src.parent) as tmp:
         for i, line in enumerate(plan.lines):
             a, b = line.bounds
@@ -253,10 +282,15 @@ def mix(scene):
                 if os.getenv("CINEMA_PREVIEW_FIT") != "1":
                     long_lines.append(i)
                     continue
-                a, fitted = preview_fit(plan, i, pcm, Path(tmp))
+                try:
+                    a, fitted = preview_fit(plan, i, pcm, Path(tmp), occupied=occupied)
+                except economy.TightSlot:
+                    long_lines.append(i)
+                    continue
             if a+len(fitted) > len(track) or not np.isfinite(fitted).all():
                 raise MediaError(cinema_voice.BAD_TAKE)
             track[a:a+len(fitted)] += fitted
+            occupied = max(occupied, a+len(fitted))
     if long_lines:
         scene.shorten(long_lines)
     if scene.src.suffix == ".wav":
@@ -279,7 +313,7 @@ async def render(scene, key, stage):
     def convert():
         lines = [scene.plan.lines[i] for i in indices]
         refs = {x.speaker: scene.plan.references[x.speaker] for x in lines}
-        return cinema_voice.Converter().transfer(lines, refs, takes)
+        return cinema_voice.Converter().transfer(lines, refs, takes, scene.targets)
 
     voices = await asyncio.to_thread(convert)
     scene.voices.update(zip(indices, voices, strict=True))
@@ -317,6 +351,52 @@ def restore(scene):
     with np.load(scene.src.with_suffix(".npz"), allow_pickle=False) as arrays:
         refs = {int(k): arrays[k] for k in arrays.files if k != "bed"}
         scene.plan = replace(scene.plan, bed=arrays["bed"], references=refs)
+
+
+def cast_movie(sections):
+    """Only link a returning voice on a clear, compatible acoustic match.
+
+    Speaker numbers are local to each section. Keep just one vector per actor
+    in this job, and never match two speakers in one scene to the same actor.
+    """
+    scenes = [item for _, _, item in sections if isinstance(item, Scene)]
+    if len(scenes) < 2:
+        return
+    bank = []
+    encoder = None
+    for scene in scenes:
+        choices = voice_choices(scene.plan.lines)
+        with np.load(scene.src.with_suffix(".npz"), allow_pickle=False) as arrays:
+            for speaker in choices:
+                ref = arrays[str(speaker)]
+                if ref.ndim != 1 or len(ref) < RATE:
+                    continue
+                if encoder is None:
+                    encoder = cinema_voice.Encoder()
+                scene.targets[speaker] = encoder.encode(ref)
+        vectors, matches = {}, []
+        for speaker, target in scene.targets.items():
+            vector = target.flatten()
+            norm = np.linalg.norm(vector)
+            if not np.isfinite(norm) or norm < 1e-6:
+                raise MediaError(cinema_voice.BAD_TAKE)
+            vectors[speaker] = vector = vector/norm
+            scores = sorted(((float(vector @ other), j) for j, (other, voice, _) in enumerate(bank)
+                             if voice in choices[speaker]), reverse=True)
+            if scores and scores[0][0] >= .75 and (len(scores) == 1 or scores[0][0]-scores[1][0] >= .08):
+                matches.append((scores[0][0], speaker, scores[0][1]))
+        locked, used = {}, set()
+        for _, speaker, j in sorted(matches, reverse=True):
+            _, voice, target = bank[j]
+            if j not in used and voice not in locked.values():
+                used.add(j)
+                locked[speaker] = voice
+                scene.targets[speaker] = target
+        scene.inputs = inputs_for(scene.plan.lines, locked=locked)
+        chosen = {x.speaker: item["voice_id"] for x, item in zip(scene.plan.lines, scene.inputs)}
+        for speaker, vector in vectors.items():
+            if speaker not in locked:
+                bank.append((vector, chosen[speaker], scene.targets[speaker]))
 
 
 def prefetch(src, offset, length):
@@ -376,6 +456,7 @@ async def prepare_movie(src, gemini_key, duration, stage, *, sections=None):
         movie.sections.append((offset, length, item))
     if not any(isinstance(s, Scene) for _, _, s in movie.sections):
         raise economy.NoSpeech("Հստակ խոսք չգտա։")
+    await asyncio.to_thread(cast_movie, movie.sections)
     return movie
 
 

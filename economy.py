@@ -45,6 +45,7 @@ class Line:
     tone: str
     register: str = ""
     compact: str = ""
+    voice_family: str = "uncertain"
 
     @property
     def spoken(self):
@@ -187,6 +188,12 @@ def cinema_rows(rows, duration_ms, speech):
             if end >= b and end-MIN_TURN_MS >= before:
                 row.update(start_ms=end-MIN_TURN_MS, end_ms=end)
         i += 1
+    for index, row in enumerate(rows, 1):
+        # A collapsed clock (e.g. six countdown numbers in 250 ms) cannot
+        # be fixed by speeding up or talking over the next character.
+        words = len(re.findall(r"\w+", row["original"]))
+        if words >= 3 and (words-1)*115 > row["end_ms"] - row["start_ms"]:
+            raise timing_error(index, "Մի քանի բառի համար չափազանց քիչ ժամանակ է նշված։")
     return rows
 
 
@@ -215,7 +222,8 @@ def parse_lines(data, duration_ms):
                     for x in (src, dst)) or tone not in TONES or any(c in dst for c in "<>[]|")):
             raise MediaError("Թարգմանված տողերը ստուգումը չանցան։ Fish-ին ոչինչ չի ուղարկվել։")
         rows.append((index, Line(sp, a, b, src.strip(), dst.strip(), tone,
-                                 row.get("register", ""), row.get("short", ""))))
+                                 row.get("register", ""), row.get("short", ""),
+                                 row.get("voice_family", "uncertain"))))
     lines = normalize_timeline(rows, duration_ms)
     if sum(len(x.spoken.encode()) for x in lines) > MAX_TEXT:
         raise MediaError("Տեքստը գերազանցեց Economy-ի ծախսի սահմանը։ Ուղարկիր կարճ հատված։")
