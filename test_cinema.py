@@ -215,6 +215,20 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(MediaError):
                 cinema.slices(bad, items, 2*RATE)
 
+    async def test_402_pauses_and_reuses_paid_groups_after_manual_retry(self):
+        with TemporaryDirectory() as tmp, patch("aiohttp.ClientSession.post", side_effect=[
+                FakeReply(b"one"), FakeReply(b"", 402), FakeReply(b"two")]) as post:
+            journal = checkpoints.Journal(Path(tmp)/"test.sqlite3", "test")
+            group = [{"voice_id": "test", "text": "Հա։"}]
+            async with economy.client() as session:
+                await cinema.dialogue(session, "test", group, journal)
+                with self.assertRaisesRegex(checkpoints.Rejected, "402"):
+                    await cinema.dialogue(session, "test", group*2, journal)
+                self.assertEqual(post.call_count, 2)
+                self.assertEqual(await cinema.dialogue(session, "test", group, journal), b"one")
+                self.assertEqual(await cinema.dialogue(session, "test", group*2, journal), b"two")
+                self.assertEqual(post.call_count, 3)
+
     async def test_completed_dialogue_cached_and_uncertain_call_never_retried(self):
         with TemporaryDirectory() as tmp, patch.object(economy, "post") as post:
             journal = checkpoints.Journal(Path(tmp)/"test.sqlite3", "test")

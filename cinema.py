@@ -116,6 +116,12 @@ async def dialogue(session, key, inputs, journal):
             return await economy.post(session, ENDPOINT, "ElevenLabs", 12_000_000,
                                       headers={"xi-api-key": key}, json=body)
         except checkpoints.Uncertain as exc:
+            if str(exc).startswith("ElevenLabs · HTTP 402 "):
+                # A payment refusal is safe to offer for manual retry. Never
+                # apply the automatic Gemini retry loop to a paid voice call.
+                raise checkpoints.Rejected(
+                    "ElevenLabs · HTTP 402 · Ստուգիր բանալու կրեդիտների սահմանը և հաշվի մնացորդը։ "
+                    "10 րոպեի ընթացքում կարող ես շարունակել նույն տեղից։") from exc
             if str(exc).startswith(("ElevenLabs · HTTP 401 ", "ElevenLabs · HTTP 403 ")):
                 raise checkpoints.Rejected("ElevenLabs-ում ստուգիր Text to Speech → Access և հաշիվդ։") from exc
             raise
