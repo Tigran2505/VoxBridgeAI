@@ -21,6 +21,35 @@ from stems import RATE
 from test_economy import ROWS, KEYS, FakeReply, draft_reply, speech_reply, signal
 
 
+class DialogueCuts(unittest.TestCase):
+    def test_next_syllable_stays_with_its_speaker_across_multiple_cuts(self):
+        block = RATE // 100
+        track = np.zeros(300*block, dtype="f")
+        track[:60*block] = .1
+        track[94*block:155*block] = .2
+        track[187*block:] = .3
+        spans = [(0, RATE), (RATE, 2*RATE), (2*RATE, 3*RATE)]
+        cuts = cinema.dialogue_cuts(track, spans)
+        np.testing.assert_allclose([track[a:b].max() for a, b in cuts], [.1, .2, .3])
+        self.assertEqual([np.count_nonzero(track[a:b]) for a, b in cuts],
+                         [60*block, 61*block, 113*block])
+        self.assertEqual(cuts[0][1], cuts[1][0])
+        self.assertEqual(cuts[1][1], cuts[2][0])
+
+    def test_keep_ambiguous_cuts_and_explicit_gaps(self):
+        block = RATE // 100
+        spans = [(0, RATE), (RATE, 2*RATE)]
+        for a, b in [(0, 95), (46, 77), (80, 86), (65, 103), (0, 0)]:
+            track = np.full(2*RATE, .1, dtype="f")
+            track[a*block:b*block] = 0
+            self.assertEqual(cinema.dialogue_cuts(track, spans), spans)
+        track[53*block:91*block] = 0
+        gap = [(0, RATE), (RATE+block, 2*RATE)]
+        self.assertEqual(cinema.dialogue_cuts(track, gap), gap)
+        track[RATE:RATE+6*block] = 0
+        self.assertEqual(cinema.dialogue_cuts(track, spans), spans)
+
+
 class Cinema(unittest.IsolatedAsyncioTestCase):
     def test_cast_by_timbre_not_shouted_pitch_and_keep_voice_on_retake(self):
         first = economy.Line(1, 0, 1000, "A", "Հիմա։", "urgent", "high", "Բա։", "masculine")

@@ -115,6 +115,37 @@ def slices(segments, inputs, frames):
     return spans
 
 
+def dialogue_cuts(track, spans):
+    """Keep the next speaker's onset intact when a reported cut lands inside it."""
+    cuts = list(spans)
+    block = RATE // 100
+    for i in range(1, len(cuts)):
+        left, cut = cuts[i-1]
+        start, right = cuts[i]
+        # Only adjust adjoining, validated intervals. Never absorb an unassigned gap.
+        if start != cut or right-cut < 5*block or cut-left < 24*block:
+            continue
+        count = min(32, (cut-left)//block)
+        frames = track[cut-count*block:cut+5*block].reshape(-1, block)
+        rms = np.sqrt(np.mean(frames**2, axis=1))
+        if rms[count-1] < .001 or np.count_nonzero(rms[count:] > .001) < 4:
+            continue
+        # Require a sustained pause followed by continuous sound across the
+        # cut. Do not treat a consonant closure or a quiet ending as a pause.
+        silent = rms[:count] < .0007
+        ends = np.flatnonzero(silent)
+        if not len(ends):
+            continue
+        onset = int(ends[-1])+1
+        if count-onset > 16 or onset < 10 or not silent[onset-10:onset].all():
+            continue
+        split = cut-(count-onset+4)*block
+        if split-left < 9*block or not economy.active_span(track[left:split])[1]:
+            continue
+        cuts[i-1], cuts[i] = (left, split), (split, right)
+    return cuts
+
+
 def decode(data, inputs, folder):
     try:
         body = json.loads(data)
@@ -129,7 +160,7 @@ def decode(data, inputs, folder):
                "-ar", RATE, "-ac", 2, "-c:a", "pcm_s16le", wav)
         track = read_pcm(wav).mean(axis=1)
     result = []
-    for a, b in slices(segments, inputs, len(track)):
+    for a, b in dialogue_cuts(track, slices(segments, inputs, len(track))):
         take = track[a:b]
         start, stop = economy.active_span(take)
         if stop-start < RATE*.08:
