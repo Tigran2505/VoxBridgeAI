@@ -18,10 +18,50 @@ import economy
 import gemini
 from media import MediaError
 from stems import RATE
-from test_economy import ROWS, KEYS, draft_reply, speech_reply, signal
+from test_economy import ROWS, KEYS, FakeReply, draft_reply, speech_reply, signal
 
 
 class Cinema(unittest.IsolatedAsyncioTestCase):
+    async def test_review_503_uses_same_prompt_on_backup_and_reuses_both_steps(self):
+        rows = [dict(row, translation="Հասկացա։") for row in ROWS]
+        data = json.loads(draft_reply(rows).payload)
+        part = data["candidates"][0]["content"]["parts"][0]
+        part["text"] = json.dumps([dict(item, register="low", translation="Հասկացա քեզ։")
+                                   for item in json.loads(part["text"])])
+        replies = [speech_reply(rows), draft_reply(rows), FakeReply(b"", 503),
+                   FakeReply(json.dumps(data).encode())]
+        with TemporaryDirectory() as tmp, patch("aiohttp.ClientSession.post", side_effect=replies) as send:
+            async with economy.client() as session:
+                for resume in (False, True):
+                    journal = checkpoints.Journal(Path(tmp)/"requests.db", "one", resume=resume)
+                    lines = await economy.analyze(session, "test", b"audio", "hy", 5000,
+                                                  journal=journal, cinema=True)
+                    self.assertEqual(lines[0].translation, "Հասկացա քեզ։")
+        self.assertEqual([call.args[0] for call in send.call_args_list], [*gemini.MODELS, gemini.TRANSLATE])
+        self.assertEqual(send.call_args_list[2].kwargs["json"], send.call_args_list[3].kwargs["json"])
+
+    async def test_uncertain_review_never_switches_provider(self):
+        with patch("aiohttp.ClientSession.post", side_effect=TimeoutError) as send:
+            async with economy.client() as session:
+                with self.assertRaises(checkpoints.Uncertain):
+                    await economy.request(session, gemini.REVIEW, "Gemini", 1000,
+                                          json={}, cinema_review=True)
+            send.assert_called_once()
+
+    async def test_movie_resumes_failed_section_without_recutting(self):
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp)/"source.mp4"
+            sections = []
+            first, second = Mock(spec=cinema.Scene), Mock(spec=cinema.Scene)
+            with patch.object(longform, "cut", side_effect=lambda src, wav, *_: wav.write_bytes(b"x")) as cut, \
+                    patch.object(cinema, "offload"), \
+                    patch.object(cinema, "prepare_scene", side_effect=[first, checkpoints.Rejected(), second]):
+                with self.assertRaises(checkpoints.Rejected):
+                    await cinema.prepare_movie(src, "key", 92000, AsyncMock(), sections=sections)
+                result = await cinema.prepare_movie(src, "key", 92000, AsyncMock(), sections=sections)
+                self.assertEqual([part[2] for part in result.sections], [first, second])
+                self.assertEqual(cut.call_count, 2)
+
     async def test_local_telegram_two_gb_boundary_and_cloud_limit(self):
         item = Mock(mime_type="video/mp4", file_size=2_000_000_000, duration=10800)
         message = Mock(video=item)
@@ -156,12 +196,12 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
         video = dict(msg, video=dict(file_id="f", file_unique_id="g", mime_type="video/mp4",
                                      file_size=9000, duration=30, width=144, height=96))
         with TemporaryDirectory() as tmp, patch.object(bot.eco_config, "load", return_value=KEYS), \
-                patch("longform.receive", new_callable=AsyncMock), \
+                patch("longform.receive", new_callable=AsyncMock) as receive, \
                 patch.object(cinema, "prepare", new_callable=AsyncMock) as prepare, \
                 patch.object(cinema, "render", new_callable=AsyncMock) as render, \
                 patch.object(bot, "upload_result", new_callable=AsyncMock) as upload:
             dp.include_router(bot.cinema_router(bot.Settings(7, "test", True, None), queue, Path(tmp)))
-            prepare.return_value = Mock(preview=lambda: "Հայերեն")
+            prepare.side_effect = [checkpoints.Rejected("503"), Mock(preview=lambda: "Հայերեն")]
             render.side_effect = [checkpoints.Rejected("limit"), Path(tmp)/"dub.mp4"]
             upload.side_effect = [TimeoutError, None]
             async with Bot("123:fake") as api:
@@ -186,6 +226,12 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
                 prepare.assert_not_awaited()
                 await click(token)
                 prepare.assert_awaited_once()
+                resume = button()
+                await click(token)
+                prepare.assert_awaited_once()
+                await click(resume)
+                receive.assert_awaited_once()
+                self.assertIs(prepare.await_args_list[0].kwargs["sections"], prepare.await_args.kwargs["sections"])
                 render.assert_not_awaited()
                 consent = button()
                 await click(consent)

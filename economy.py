@@ -176,9 +176,22 @@ def parse_lines(data, duration_ms):
     return lines
 
 
-async def request(client, endpoint, provider, cap, *, journal=None, step="", **options):
+class GeminiUnavailable(checkpoints.Rejected):
+    """Only an explicit HTTP 503 can switch reviewers."""
+
+
+async def request(client, endpoint, provider, cap, *, journal=None, step="", cinema_review=False, **options):
     async def send():
-        return await post(client, endpoint, provider, cap, **options)
+        nonlocal endpoint
+        try:
+            return await post(client, endpoint, provider, cap, **options)
+        except GeminiUnavailable:
+            if not cinema_review or endpoint != gemini.REVIEW:
+                raise
+            # One review checkpoint, distinct from the draft. Keep the exact
+            # review audio, prompt and schema even when the primary is down.
+            endpoint = gemini.TRANSLATE
+            return await post(client, endpoint, provider, cap, **options)
 
     payload = (options["data"] if "data" in options else
                json.dumps(options["json"], separators=(",", ":")).encode())
@@ -196,8 +209,8 @@ async def post(client, endpoint, provider, cap, **options):
         async with client.post(endpoint, allow_redirects=False, **options) as response:
             if response.status == 503 and provider == "Gemini" and endpoint in gemini.MODELS:
                 # Only retry an explicit Gemini refusal. Timeouts and Fish writes stay ambiguous.
-                raise checkpoints.Rejected("Gemini · HTTP 503 · Ծառայությունը ժամանակավորապես անհասանելի է։ "
-                                           "Փորձիր մի փոքր ուշ։")
+                raise GeminiUnavailable("Gemini · HTTP 503 · Ծառայությունը ժամանակավորապես անհասանելի է։ "
+                                        "Փորձիր մի փոքր ուշ։")
             if response.status == 429:
                 raise checkpoints.Rejected(f"{provider} · Հարցումների սահմանը լրացել է։")
             if response.status != 200:
@@ -242,6 +255,7 @@ async def analyze(client, key, audio, language, duration_ms, *, journal=None, pr
                                gemini.REVIEW: (.32, "Ստուգում եմ թարգմանությունը")}[url]
             await stage(fraction, label)
         return await request(client, url, "Gemini", 1_000_000, headers={"x-goog-api-key": key},
+                             cinema_review=cinema and url == gemini.REVIEW,
                              journal=journal, step=prefix + "/" + url.split("/")[-1], json=body)
 
     raw = await call(gemini.TRANSCRIBE, gemini.transcription(audio))

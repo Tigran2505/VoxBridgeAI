@@ -158,21 +158,28 @@ class Scene:
                 "Ձայնի նմանակումը կկատարի բոտը։")
 
 
-async def prepare(src, gemini_key, stage):
+async def prepare(src, gemini_key, stage, *, sections=None):
     await asyncio.to_thread(cinema_voice.verify)
     duration = await asyncio.to_thread(longform.probe, src)
     if src.stat().st_size > MAX_BYTES or duration > MAX_SECONDS*1000:
-        return await prepare_movie(src, gemini_key, duration, stage)
-    wav, _ = await asyncio.to_thread(extract, src)
+        return await prepare_movie(src, gemini_key, duration, stage, sections=sections)
+    wav = src.with_name("speech.wav")
+    if not wav.is_file():
+        wav, _ = await asyncio.to_thread(extract, src)
     return await prepare_scene(src, wav, gemini_key, stage)
 
 
 async def prepare_scene(src, wav, gemini_key, stage):
     await stage(.05, "Առանձնացնում եմ խոսքը")
-    speech, bed = await asyncio.to_thread(economy.separate, wav)
-    audio = economy.mono_wav(speech.mean(axis=1)*.7 + bed.mean(axis=1)*.42)
     path = src.with_name("requests.sqlite3")
-    journal = checkpoints.Journal(path, "cinema-v1")
+    resume = path.is_file()
+    if resume:
+        speech = await asyncio.to_thread(read_pcm, wav.with_name("dialogue.wav"))
+        bed = await asyncio.to_thread(read_pcm, wav.with_name("background.wav"))
+    else:
+        speech, bed = await asyncio.to_thread(economy.separate, wav)
+    audio = economy.mono_wav(speech.mean(axis=1)*.7 + bed.mean(axis=1)*.42)
+    journal = checkpoints.Journal(path, "cinema-v1", resume=resume)
     async with economy.client() as session:
         try:
             lines = await economy.analyze(session, gemini_key, audio, "hy", round(len(speech)*1000/RATE),
@@ -274,20 +281,22 @@ def restore(scene):
         scene.plan = replace(scene.plan, bed=arrays["bed"], references=refs)
 
 
-async def prepare_movie(src, gemini_key, duration, stage):
-    movie = Movie(src, duration)
-    for offset, length in longform.spans(duration, longform.ANALYSIS_MS):
+async def prepare_movie(src, gemini_key, duration, stage, *, sections=None):
+    movie = Movie(src, duration, sections if sections is not None else [])
+    for index, (offset, length) in enumerate(longform.spans(duration, longform.ANALYSIS_MS)):
+        if index < len(movie.sections):
+            continue
         if shutil.disk_usage(src.parent).free < 1_000_000_000:
             raise MediaError("Սերվերի սկավառակի վրա տեղը բավարար չէ։")
         folder = src.parent / f"section-{offset}"
-        folder.mkdir()
+        folder.mkdir(exist_ok=True)
         wav = folder / "audio.wav"
 
         async def phase(progress, label):
             await stage(.03 + .41*(offset+length*progress/.4)/duration, label)
 
         item = wav
-        if await asyncio.to_thread(longform.cut, src, wav, offset, length):
+        if wav.is_file() or await asyncio.to_thread(longform.cut, src, wav, offset, length):
             try:
                 item = await prepare_scene(wav, wav, gemini_key, phase)
             except economy.NoSpeech:

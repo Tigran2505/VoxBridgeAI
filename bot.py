@@ -762,15 +762,24 @@ def cinema_router(cfg, queue, root, *, enabled=False):
                 await msg.edit_text("Չեղարկված է։")
             elif action == "deliver":
                 await deliver(item)
-            elif action == "analyze":
+            elif action in ("analyze", "review"):
                 key = eco_config.load().gemini
                 if not key or not remaining(DATABASE, cfg.limit):
                     raise MediaError("Ստուգիր Gemini-ի բանալին ու փորձերի սահմանը։")
-                await stage(.01, "Ստանում եմ տեսանյութը")
-                directory = TemporaryDirectory(dir=root, prefix="cinema-")
-                original, link = item
-                src = await longform.receive(bot, original, link, Path(directory.name))
-                scene = await cinema.prepare(src, key, stage)
+                if action == "analyze":
+                    await stage(.01, "Ստանում եմ տեսանյութը")
+                    directory = TemporaryDirectory(dir=root, prefix="cinema-")
+                    original, link = item
+                    src = await longform.receive(bot, original, link, Path(directory.name))
+                    sections = []
+                else:
+                    src, sections = item
+                try:
+                    scene = await cinema.prepare(src, key, stage, sections=sections)
+                except checkpoints.Rejected as exc:
+                    menu = offer("review", (src, sections), "Շարունակել նույն տեղից")
+                    await msg.edit_text(str(exc) + " Արդյունքները կպահեմ 10 րոպե։", reply_markup=menu)
+                    return
                 if isinstance(scene, cinema.Movie):
                     scene.local = bot.session.api.is_local
                 menu = offer("voice", scene, "Հաստատում եմ · Ձայնավորել")
