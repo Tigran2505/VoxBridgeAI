@@ -128,7 +128,7 @@ def main():
     parser.add_argument("--settings", action="store_true", help="validate local settings format")
     parser.add_argument("--benchmark", action="store_true", help="process synthetic 12s media offline")
     parser.add_argument("--services", action="store_true", help="read-only Telegram, Gemini and Fish checks")
-    parser.add_argument("--gemini", action="store_true", help="read-only lookups for all three Gemini models")
+    parser.add_argument("--gemini", action="store_true", help="read-only lookups for the configured Gemini models")
     args = parser.parse_args()
     folder = Path(os.environ.get("VOX_DATA_DIR") or Path(__file__).resolve().parent)
     stage = "runtime"

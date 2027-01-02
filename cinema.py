@@ -115,9 +115,50 @@ def slices(segments, inputs, frames):
     return spans
 
 
+def early_cuts(track, spans):
+    """Recover lagging dialogue timestamps only when the decoded tail contains speech."""
+    cuts = list(spans)
+    block = RATE // 100
+    if not cuts:
+        return cuts
+    extra = len(track) - cuts[-1][1]
+    if not 10*block <= extra <= 120*block or any(a[1] != b[0] for a, b in zip(cuts, cuts[1:])):
+        return cuts
+    # Don't attach an unrelated trailing sound after a long silence.
+    head, stop = economy.active_span(track[cuts[-1][1]:])
+    if not stop or head > 8*block:
+        return cuts
+    cuts[-1] = (cuts[-1][0], len(track))
+    # Walk backwards so that the following turn already has a safe right edge.
+    for i in range(len(cuts)-1, 0, -1):
+        left, cut = cuts[i-1]
+        right = cuts[i][1]
+        stop = min(cut+extra+35*block, right-9*block)
+        count = (stop-cut)//block
+        if count < 16 or cut-left < 9*block:
+            continue
+        # Only cross a quiet boundary if the next internal timestamp has
+        # also drifted. A dramatic pause may occur in the middle of a line.
+        before = track[cut-6*block:cut].reshape(-1, block)
+        if (np.max(np.mean(before**2, axis=1)) < .003**2
+                and (i == len(cuts)-1 or right-spans[i][1] < 20*block)):
+            continue
+        frames = track[cut:cut+count*block].reshape(-1, block)
+        silent = np.mean(frames**2, axis=1) < .0007**2
+        # Only move forward to a real pause, never into a following word.
+        starts = np.flatnonzero(np.convolve(silent.astype(int), np.ones(15), "valid") == 15)
+        if not len(starts):
+            continue
+        split = cut + (int(starts[0])+7)*block
+        if split-cut > extra+25*block or not economy.active_span(track[split:right])[1]:
+            continue
+        cuts[i-1], cuts[i] = (left, split), (split, right)
+    return cuts
+
+
 def dialogue_cuts(track, spans):
     """Keep the next speaker's onset intact when a reported cut lands inside it."""
-    cuts = list(spans)
+    cuts = early_cuts(track, spans)
     block = RATE // 100
     for i in range(1, len(cuts)):
         left, cut = cuts[i-1]

@@ -252,6 +252,18 @@ class GeminiUnavailable(checkpoints.Rejected):
 async def request(client, endpoint, provider, cap, *, journal=None, step="", cinema_review=False, **options):
     async def send():
         nonlocal endpoint
+        if endpoint == gemini.HELIUM:
+            # Cache the decision as well as successful reviews. On resume we must
+            # never change the script after an ElevenLabs request has been made.
+            for attempt in range(3):
+                try:
+                    return await post(client, endpoint, provider, cap, **options)
+                except GeminiUnavailable:
+                    if attempt < 2:
+                        await asyncio.sleep((3, 12)[attempt])
+                except checkpoints.Rejected:
+                    break
+            return b"primary-review-only"
         try:
             return await post(client, endpoint, provider, cap, **options)
         except GeminiUnavailable:
@@ -266,7 +278,10 @@ async def request(client, endpoint, provider, cap, *, journal=None, step="", cin
                json.dumps(options["json"], separators=(",", ":")).encode())
     for attempt in range(3):
         try:
-            return await checkpoints.once(journal, step, payload, send)
+            data = await checkpoints.once(journal, step, payload, send)
+            if endpoint == gemini.HELIUM and data == b"primary-review-only":
+                return None
+            return data
         except checkpoints.Rejected:
             if attempt == 2:
                 raise
@@ -334,7 +349,8 @@ async def analyze(client, key, audio, language, duration_ms, *, journal=None, pr
         if stage:
             fraction, label = {gemini.TRANSCRIBE: (.12, "Ճանաչում եմ խոսքը"),
                                gemini.TRANSLATE: (.24, "Թարգմանում եմ"),
-                               gemini.REVIEW: (.32, "Ստուգում եմ թարգմանությունը")}[url]
+                               gemini.REVIEW: (.32, "Ստուգում եմ թարգմանությունը"),
+                               gemini.HELIUM: (.36, "Ճշտում եմ բարդ հատվածները")}[url]
             await stage(fraction, label)
         return await request(client, url, "Gemini", 1_000_000, headers={"x-goog-api-key": key},
                              cinema_review=cinema and url == gemini.REVIEW,

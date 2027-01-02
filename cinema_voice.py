@@ -89,6 +89,42 @@ def protect_consonants(original, converted):
     return result[n:n+len(original)]
 
 
+def transfer_colour(take, converted):
+    """Use the clone's broad spectral envelope but keep one clean pitch and articulation."""
+    check_coverage(take, converted)
+    n, hop = 2048, 512
+    window = np.hanning(n).astype("f")
+
+    def stft(audio):
+        frames = np.lib.stride_tricks.sliding_window_view(np.pad(audio, n), n)[::hop]
+        return np.fft.rfft(frames * window)
+
+    def envelope(spectrum):
+        # Smooth across nearby harmonics and frames. Following individual peaks
+        # would impose a second pitch on the Armenian performance.
+        power = np.abs(spectrum)**2
+        for axis, radius in ((1, 8), (1, 7), (0, 4), (0, 3)):
+            bands = np.moveaxis(power, axis, 0)
+            padded = np.pad(bands, ((radius+1, radius), (0, 0)), mode="edge")
+            sums = np.cumsum(padded, axis=0, dtype=np.float64)
+            width = 2*radius+1
+            power = np.moveaxis((sums[width:] - sums[:-width]) / width, 0, axis)
+        return power / (1e-6 + power.sum(axis=1, keepdims=True))
+
+    source = stft(take)
+    ratio = (envelope(stft(converted))+1e-6) / (envelope(source)+1e-6)
+    # Bound the change and leave sibilants, breaths and unvoiced endings intact.
+    weight = np.interp(np.fft.rfftfreq(n, 1/RATE), [0, 80, 240, 3300, 5300, 8000],
+                       [0, .35, .88, .76, .22, 0])
+    source *= np.clip(ratio, .105, 8.)**(.5*weight)
+    result = np.zeros(len(take)+2*n, "f")
+    for i, frame in enumerate(np.fft.irfft(source)*window/1.5):
+        result[i*hop:i*hop+n] += frame
+    result = result[n:n+len(take)]
+    check_coverage(take, result)
+    return result
+
+
 def audible_ranges(line, lines, speech):
     """Exclude competing actors and boundary spill, then remove dead air inside the cue."""
     start, end = line.bounds
@@ -334,9 +370,7 @@ class Converter(Encoder):
             if (np.max(np.abs(clone)) < .003 or min(np.std(x) for x in levels) < 1e-6
                     or not np.corrcoef(*levels)[0, 1] > .35):
                 raise MediaError(BAD_TAKE)
-            output = protect_consonants(take, clone)
-            check_coverage(take, output)
-            yield output
+            yield transfer_colour(take, protect_consonants(take, clone))
 
     def transfer(self, lines, refs, takes, targets=None):
         if len(takes) != len(lines):

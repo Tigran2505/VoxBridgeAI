@@ -22,6 +22,32 @@ from test_economy import ROWS, KEYS, FakeReply, draft_reply, speech_reply, signa
 
 
 class DialogueCuts(unittest.TestCase):
+    def test_early_cuts_recover_final_syllable_and_pause_inside_first_turn(self):
+        block = RATE // 100
+        track = np.zeros(372*block, dtype="f")
+        track[4*block:75*block] = .12
+        track[102*block:150*block] = .13
+        track[177*block:259*block] = .23
+        track[285*block:344*block] = .31
+        spans = [(0, RATE), (RATE, 2*RATE), (2*RATE, 3*RATE)]
+        cuts = cinema.dialogue_cuts(track, spans)
+        self.assertEqual(cuts[-1][1], len(track))
+        self.assertTrue(all(first[1] == second[0] for first, second in zip(cuts, cuts[1:])))
+        self.assertEqual([np.count_nonzero(track[a:b]) for a, b in cuts],
+                         [119*block, 82*block, 59*block])
+
+    def test_early_cuts_do_not_absorb_unassigned_gaps_or_remote_tail(self):
+        block = RATE // 100
+        spans = [(0, RATE), (RATE, 2*RATE)]
+        track = np.zeros(270*block, dtype="f")
+        track[:112*block] = .2
+        track[143*block:192*block] = .3
+        track[230*block:] = .4
+        self.assertEqual(cinema.dialogue_cuts(track, spans), spans)
+        track[192*block:] = .3
+        gap = [(0, RATE), (RATE+block, 2*RATE)]
+        self.assertEqual(cinema.dialogue_cuts(track, gap), gap)
+
     def test_next_syllable_stays_with_its_speaker_across_multiple_cuts(self):
         block = RATE // 100
         track = np.zeros(300*block, dtype="f")
@@ -61,9 +87,10 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
         part["text"] = json.dumps(reviewed)
         context = (dict(original="I quit.", translation="Գնում եմ։"),)
         with patch.object(economy, "request", side_effect=[speech_reply(rows).payload,
-                          draft_reply(rows).payload, json.dumps(data).encode()]) as post:
+                          draft_reply(rows).payload, json.dumps(data).encode(),
+                          json.dumps(data).encode()]) as post:
             lines = await economy.analyze(None, "key", b"audio", "hy", 5000, cinema=True, context=context)
-        self.assertEqual(post.await_count, 3)
+        self.assertEqual([entry.args[1] for entry in post.await_args_list], list(gemini.MODELS))
         for call in post.await_args_list[1:]:
             prompt = call.kwargs["json"]["contents"][0]["parts"][0]["text"]
             self.assertIn("Գնում եմ։", prompt)
@@ -132,6 +159,29 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
         whispered = economy.replace(lines[0], delivery="whispered")
         self.assertEqual(cinema_voice.performances([whispered], speech)[0].hz, 0.)
 
+    def test_voice_colour_retains_one_pitch_and_final_consonants(self):
+        t = np.arange(RATE, dtype="f") / RATE
+
+        def wave(hz):
+            return np.sin(2*np.pi*hz*t)
+
+        take = .2*wave(145) + .05*wave(1450) + .02*wave(9200)
+        target = .2*wave(187) + .18*wave(1496)
+        result = cinema_voice.transfer_colour(take, target)
+        self.assertEqual(result.shape, take.shape)
+        self.assertTrue(np.isfinite(result).all())
+
+        def gain(data, hz):
+            return abs(np.dot(data, wave(hz)))
+
+        self.assertLess(gain(result, 187), gain(result, 145)*.05)
+        self.assertGreater(gain(result, 1450), gain(take, 1450)*1.2)
+        self.assertAlmostEqual(gain(result, 9200)/gain(take, 9200), 1, delta=.03)
+        np.testing.assert_allclose(cinema_voice.transfer_colour(take, take), take, atol=.001)
+        target[-RATE//4:] = 0
+        with self.assertRaises(MediaError):
+            cinema_voice.transfer_colour(take, target)
+
     def test_pitch_guard_keeps_valid_audio_on_unsupported_filter_or_octave_error(self):
         take = signal(1, 130)[:, 0]
         with patch.object(cinema_voice.subprocess, "check_output", side_effect=OSError) as cmd:
@@ -164,7 +214,7 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scene.inputs[0]["voice_id"], pool["low"][1])
 
     async def test_review_can_split_mistaken_speaker_without_moving_words(self):
-        rows = [dict(row, speaker=1, translation="Լսո՞ւմ ես։") for row in ROWS]
+        rows = [dict(row, speaker=1, translation="Լսո՞ւմ ես։", tone="neutral") for row in ROWS]
         raw = json.loads(draft_reply(rows).payload)
         part = raw["candidates"][0]["content"]["parts"][0]
         entries = [dict(item, actor=i+1, register="high", voice_family="masculine")
@@ -384,7 +434,7 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
                 analyze.assert_awaited_once()
 
     async def test_review_503_uses_same_prompt_on_backup_and_reuses_both_steps(self):
-        rows = [dict(row, translation="Հասկացա։") for row in ROWS]
+        rows = [dict(row, translation="Հասկացա։", tone="neutral") for row in ROWS]
         data = json.loads(draft_reply(rows).payload)
         part = data["candidates"][0]["content"]["parts"][0]
         part["text"] = json.dumps([dict(item, register="low", translation="Հասկացա քեզ։")
@@ -398,7 +448,8 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
                     lines = await economy.analyze(session, "test", b"audio", "hy", 5000,
                                                   journal=journal, cinema=True)
                     self.assertEqual(lines[0].translation, "Հասկացա քեզ։")
-        self.assertEqual([call.args[0] for call in send.call_args_list], [*gemini.MODELS, gemini.TRANSLATE])
+        self.assertEqual([call.args[0] for call in send.call_args_list],
+                         [gemini.TRANSCRIBE, gemini.TRANSLATE, gemini.REVIEW, gemini.TRANSLATE])
         self.assertEqual(send.call_args_list[2].kwargs["json"], send.call_args_list[3].kwargs["json"])
 
     async def test_uncertain_review_never_switches_provider(self):
@@ -476,11 +527,13 @@ class Cinema(unittest.IsolatedAsyncioTestCase):
         reviewed[0].update(translation="Եկա՜ր։", tone="relieved", short="Վերջապես դու եկար։")
         reviewed[1].update(short="Ո՞ւր։")
         part["text"] = json.dumps(reviewed)
+        full = json.dumps(data).encode()
+        part["text"] = json.dumps(reviewed[:1])
         with patch.object(economy, "request", side_effect=[speech_reply(rows).payload, draft,
-                                                         json.dumps(data).encode()]) as call:
+                                                         full, json.dumps(data).encode()]) as call:
             lines = await economy.analyze(None, "test", b"sound", "hy", 5000, cinema=True)
         self.assertEqual([x.args[1] for x in call.await_args_list], list(gemini.MODELS))
-        prompt = call.await_args_list[-1].kwargs["json"]["contents"][0]["parts"][0]["text"]
+        prompt = call.await_args_list[2].kwargs["json"]["contents"][0]["parts"][0]["text"]
         self.assertIn("film scene", prompt)
         self.assertIn("Ո՞ւր ես։", prompt)
         self.assertEqual([x.compact for x in lines], ["", "Ո՞ւր։"])

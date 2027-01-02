@@ -118,11 +118,13 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
     async def test_armenian_review_hears_both_sides_even_when_drafts_are_easy(self):
         simple = [dict(ROWS[0], translation="Բարև։", tone="whisper"),
                   dict(ROWS[1], translation="Ո՞վ է։", tone="neutral")]
-        call = AsyncMock(side_effect=[draft_reply(simple).payload, draft_reply(simple).payload])
+        call = AsyncMock(side_effect=[draft_reply(simple).payload, draft_reply(simple).payload,
+                                      draft_reply(simple[:1]).payload])
         lines = ec.parse_lines(simple, 5000)
         result = await gemini.translate(call, lines, "Armenian", b"wav", timing=[1400, 1400])
-        self.assertEqual([c.args[0] for c in call.await_args_list], [gemini.TRANSLATE, gemini.REVIEW])
-        brief = json.loads(call.await_args.args[1]["contents"][0]["parts"][0]["text"].splitlines()[-1])
+        self.assertEqual([c.args[0] for c in call.await_args_list],
+                         [gemini.TRANSLATE, gemini.REVIEW, gemini.HELIUM])
+        brief = json.loads(call.await_args_list[1].args[1]["contents"][0]["parts"][0]["text"].splitlines()[-1])
         self.assertEqual([row["speaker"] for row in brief], [1, 2])
         self.assertEqual(brief[0]["draft_beats"], 2)
         self.assertEqual(gemini.speech_beats("Ուզո՞ւմ ես։"), 3)
@@ -282,7 +284,7 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
     async def test_mandatory_armenian_review_short_audio_unchanged_clock(self):
         line = ec.Line(1, 8000, 10000, "How are you?", "", "neutral")
         call = AsyncMock(side_effect=[draft_reply([dict(ROWS[0],translation="How are you?")]).payload,
-                                      draft_reply([dict(ROWS[0],translation="Ո՞նց ես։")]).payload])
+                                      draft_reply([dict(ROWS[0],translation="Ո՞նց ես։", tone="neutral")]).payload])
         result = await gemini.translate(call, [line], "Armenian", ec.mono_wav(signal(16)[:,0]))
         self.assertEqual([x.args[0] for x in call.await_args_list], [gemini.TRANSLATE,gemini.REVIEW])
         parts = call.await_args.args[1]["contents"][0]["parts"]

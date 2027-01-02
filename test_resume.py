@@ -25,6 +25,80 @@ def reply(data):
 
 
 class Translation(IsolatedAsyncioTestCase):
+    async def test_selective_helium_review_preserves_clock_actors_and_easy_text(self):
+        rows = [dict(item, tone="neutral", translation="Բարև։") for item in ROWS]
+        draft = [dict(id=i, tone="neutral", translation="Բարև։", review=i == 1) for i in range(2)]
+        full = [dict(item, register="low", actor=i+1, voice_family="masculine",
+                     delivery="plain", short="Հա։") for i, item in enumerate(draft)]
+        fixed = dict(full[1], translation="Եկա՜ր։", voice_family="feminine", register="high",
+                     start_ms=0, end_ms=99, delivery="raised", short="")
+        responses = [speech_reply(rows), reply(draft), reply(full), reply([fixed])]
+        with TemporaryDirectory() as tmp, patch("aiohttp.ClientSession.post", side_effect=responses) as post:
+            async with economy.client() as session:
+                for resumed in (False, True):
+                    ledger = Journal(Path(tmp)/"movie.db", "movie", resume=resumed)
+                    lines = await economy.analyze(session, "key", b"wav", "hy", 5000, journal=ledger,
+                                                  cinema=True, stage=AsyncMock())
+                    self.assertEqual([line.translation for line in lines], ["Բարև։", "Եկա՜ր։"])
+                    self.assertEqual([line.start for line in lines], [0, 2400])
+                    self.assertEqual([line.speaker for line in lines], [1, 2])
+                    self.assertEqual(lines[1].voice_family, "feminine")
+                    self.assertEqual(lines[1].compact, "")
+        self.assertEqual([p.args[0] for p in post.call_args_list], list(gemini.MODELS))
+        prompt = post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
+        targets = json.loads(prompt.splitlines()[-1])
+        self.assertEqual([x["id"] for x in targets], [1])
+        self.assertEqual(targets[0]["before"]["translation"], "Բարև։")
+        schema = post.call_args.kwargs["json"]["generationConfig"]["responseSchema"]
+        self.assertEqual((schema["minItems"], schema["maxItems"]), (1, 1))
+
+    def test_only_problematic_turns_are_selected(self):
+        rows = [dict(id=i, speaker=1, start_ms=2000*i, end_ms=2000*i+1700, slot_ms=1700,
+                     original="Okay.") for i in range(9)]
+        primary = {i: dict(translation="Լավ։", tone="neutral", voice_family="masculine")
+                   for i in range(len(rows))}
+        self.assertFalse(gemini.difficult_turns(rows, primary, set(), cinema=True))
+        rows[2]["repeat_of"] = 1
+        rows[5].update(start_ms=9400, speaker=2, slot_ms=2200)
+        rows[7].update(slot_ms=350)
+        primary[7]["translation"] = "Հիմա գնանք այստեղից։"
+        self.assertEqual(gemini.difficult_turns(rows, primary, {0}, cinema=True), {0, 1, 2, 4, 5, 7})
+
+    async def test_helium_refusal_is_cached_and_timeout_is_not_replayed(self):
+        for status, expected in ((503, 3), (429, 1)):
+            with TemporaryDirectory() as tmp, patch("aiohttp.ClientSession.post", return_value=FakeReply(b"", status)) as post, \
+                    patch("economy.asyncio.sleep", new_callable=AsyncMock):
+                async with economy.client() as session:
+                    for resumed in (False, True):
+                        ledger = Journal(Path(tmp)/"movie.db", "movie", resume=resumed)
+                        result = await economy.request(session, gemini.HELIUM, "Gemini", 1000,
+                                                       journal=ledger, step="review", json={})
+                        self.assertIsNone(result)
+                self.assertEqual(post.call_count, expected)
+        with patch("aiohttp.ClientSession.post", side_effect=TimeoutError) as post:
+            async with economy.client() as session:
+                with self.assertRaises(Uncertain):
+                    await economy.request(session, gemini.HELIUM, "Gemini", 1000, json={})
+            post.assert_called_once()
+
+    async def test_helium_never_relabels_actor_or_overwrites_unreviewed_cast(self):
+        rows = [dict(row, id=i, speaker=1, slot_ms=2100) for i, row in enumerate(ROWS)]
+        primary = {i: dict(translation="Հա։", tone="neutral", speaker=1, register="low",
+                           voice_family="masculine") for i in range(2)}
+        correction = dict(id=1, translation="Այո։", tone="warm", register="high",
+                          actor=1, voice_family="feminine", delivery="plain")
+        async def run(items):
+            return await gemini.refine_armenian(AsyncMock(return_value=reply(items).payload), rows, primary,
+                                                b"wav", {1}, cinema=True, context=())
+        result = await run([correction])
+        self.assertEqual((result[1]["voice_family"], result[1]["register"]), ("masculine", "low"))
+        self.assertEqual(result[1]["translation"], "Այո։")
+        self.assertEqual(await run([]), primary)
+        for broken in ([correction, correction], [dict(correction, actor=2)],
+                       [dict(correction, id=0)], [dict(correction, translation="Wrong")]):
+            with self.assertRaises(MediaError):
+                await run(broken)
+
     async def test_gemini_503_only_retries_failed_stage_and_checkpoints_once(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)/"trial.db"
@@ -56,7 +130,8 @@ class Translation(IsolatedAsyncioTestCase):
                 speech_reply(ROWS), reply(draft), reply(review)]) as post:
             async with economy.client() as client:
                 lines = await economy.analyze(client, KEYS.gemini, b"wav", "ru", 5000)
-        self.assertEqual(tuple(c.args[0] for c in post.call_args_list), gemini.MODELS)
+        self.assertEqual(tuple(c.args[0] for c in post.call_args_list),
+                         (gemini.TRANSCRIBE, gemini.TRANSLATE, gemini.REVIEW))
         prompt = post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
         self.assertNotIn(ROWS[0]["original"], prompt)
         self.assertEqual(lines[0].translation, ROWS[0]["translation"])
